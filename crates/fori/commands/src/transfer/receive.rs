@@ -628,6 +628,22 @@ fn receive<H: HashKind>(
     // disturbing the original file order used for the publication check.
     let shallow: Vec<_> = boundary.current().iter().copied().collect();
     let local = matches!(options.source, Source::Fetch | Source::UpdateShallow);
+    let trust = if local
+        && !rows.is_empty()
+        && check_objects
+        && !partial_pack
+        && !options.existing_promises
+        && !options.protect_local
+        && !options.borrowed
+        && matches!(session, Download::Wire(_))
+        && options.config.get("transfer.connectivitycheck").is_none_or(|s| s.eq_ignore_ascii_case(b"full"))
+        && !options.dir.join("info/grafts").try_exists().unwrap_or(true)
+        && !ranges::replacements::<H>(options.ctx)?.has_replacements()
+    {
+        Some(super::connect::Snapshot::capture(options.ctx, store, refs, depth.is_none())?)
+    } else {
+        None
+    };
     let mut walk = negotiate::Walk::new(options.ctx, store, refs, &shallow, local && negotiate);
     let mut common = None;
     // --refetch applies a new filter to existing history: neither a local
@@ -652,7 +668,12 @@ fn receive<H: HashKind>(
                     continue;
                 }
                 *found = if check_objects {
-                    match boundary.verify_objects(store, &[id], stops, &mut promised) {
+                    let verified = if let Some(trust) = &trust {
+                        trust.verify(options.ctx, store, boundary.current(), &[id], None)
+                    } else {
+                        boundary.verify_objects(store, &[id], stops, &mut promised)
+                    };
+                    match verified {
                         Ok(()) => true,
                         Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => false,
                         Err(e) => return Err(e),
@@ -918,9 +939,10 @@ fn receive<H: HashKind>(
     }
     let installed = if let Some(policy) = options.filtered_plumbing.filter(|_| filtered && !unfiltered) {
         install(options, store, &boundary, stream, keep, &wants, Check::Plumbing(policy))?
-    } else if check_objects && (ordinary || updating || write_cut || boundary.changed()) {
+    } else if check_objects && (trust.is_some() || ordinary || updating || write_cut || boundary.changed()) {
         let mut links = boundary.links(store);
-        let installed = match install(options, store, &boundary, stream, keep, &wants, Check::Track(&mut links)) {
+        let check = if trust.is_some() { Check::RefConnectivity(&mut links) } else { Check::Track(&mut links) };
+        let installed = match install(options, store, &boundary, stream, keep, &wants, check) {
             Err(error) if matches!(error.reason(), fori_core::Reason::Missing(_)) => {
                 return Ok(Receipt::Incomplete(error));
             }
@@ -929,14 +951,18 @@ fn receive<H: HashKind>(
         // Only our own keep protects the verified pack from concurrent retirement.
         let stops = if options.existing_promises || depth.is_some() { &[][..] } else { &haves[..] };
         let kept = matches!(&installed, Installation::InstalledPack(pack) if pack.kept);
-        let result = boundary.verify_frontier(
-            store,
-            kept.then_some(links),
-            &wants,
-            stops,
-            (mark_boundary, options.existing_promises),
-            promised,
-        );
+        let result = if let Some(trust) = trust {
+            trust.verify(options.ctx, store, boundary.current(), &wants, links.deferred)
+        } else {
+            boundary.verify_frontier(
+                store,
+                kept.then_some(links),
+                &wants,
+                stops,
+                (mark_boundary, options.existing_promises),
+                promised,
+            )
+        };
         if let Err(error) = result {
             if matches!(error.reason(), fori_core::Reason::Missing(_)) {
                 return Ok(Receipt::Incomplete(error));
@@ -1172,6 +1198,7 @@ enum Check<'a, 'b, H: HashKind> {
     Plumbing(Omissions),
     Filtered { trees: bool, mapped: bool },
     Track(&'a mut super::shallow::Links<'b, H>),
+    RefConnectivity(&'a mut super::shallow::Links<'b, H>),
 }
 
 fn install<'a, H: HashKind>(
@@ -1250,14 +1277,23 @@ fn install<'a, H: HashKind>(
     };
     let filtered = matches!(check, Check::Filtered { .. });
     let mut untracked;
-    let links = if let Check::Track(links) = check {
-        if keep {
-            links.track(wants);
+    let links = match check {
+        Check::Track(links) => {
+            if keep {
+                links.track(wants);
+            }
+            links
         }
-        links
-    } else {
-        untracked = boundary.links(store);
-        &mut untracked
+        Check::RefConnectivity(links) => {
+            if !receive.strict && single_pack {
+                links.deferred = Some(Default::default());
+            }
+            links
+        }
+        _ => {
+            untracked = boundary.links(store);
+            &mut untracked
+        }
     };
     let protect = options.from_promisor || options.protect_local;
     let fresh_blobless = options.source == Source::Clone

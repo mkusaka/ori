@@ -1,5 +1,5 @@
 //! Date-ordered limiting before sorting and output (Git revision.c).
-use super::{History, Options, Order, Position};
+use super::{History, ObjectEdge, Options, Order, Position};
 use fori_core::{Error, HashKind, Id, Reason, Result};
 use std::{
     cmp::Reverse,
@@ -115,6 +115,40 @@ impl<H: HashKind> History<'_, H> {
         let rows = self.sort_selected(dated.into_iter().map(|(_, pos)| pos).collect(), order)?;
         fori_core::trace::number("show-branch", "commit_reads", self.object_reads() - before);
         rows.into_iter().map(|pos| Ok((self.id(pos)?, marks[&pos] & all))).collect()
+    }
+
+    /// Select incoming commits and the excluded parents at their boundary.
+    /// An unreadable excluded commit supplies no tree witness.
+    pub fn transfer_range(
+        &mut self,
+        tips: &[Id<H>],
+        negative: &[Id<H>],
+    ) -> Result<(Vec<Position>, Vec<ObjectEdge<H>>)> {
+        let mut limited = self.limit(tips, negative, &[], &Options::default())?;
+        limited.rows.retain(|pos| !limited.excluded.contains(pos));
+        let mut boundary = HashSet::new();
+        for &tip in tips {
+            let pos = self.position(tip)?;
+            if limited.excluded.contains(&pos) {
+                boundary.insert(pos);
+            }
+        }
+        for &pos in &limited.rows {
+            boundary.extend(self.get(pos)?.parents.iter().filter(|p| limited.excluded.contains(p)).copied());
+        }
+        let edges = boundary
+            .into_iter()
+            .map(|pos| {
+                let id = self.id(pos)?;
+                let tree = match self.get(pos) {
+                    Ok(row) => Some(row.tree),
+                    Err(error) if matches!(error.reason(), Reason::Missing(_)) => None,
+                    Err(error) => return Err(error),
+                };
+                Ok(ObjectEdge { id, tree })
+            })
+            .collect::<Result<_>>()?;
+        Ok((limited.rows, edges))
     }
 
     pub(crate) fn limit(

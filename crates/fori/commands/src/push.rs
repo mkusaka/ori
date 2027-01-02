@@ -1805,6 +1805,7 @@ fn push_url<H: HashKind>(
         let store = refreshed.as_ref().unwrap_or(&store);
         let options = PackOptions {
             thin: opts.thin,
+            delta_base_offset: matches!(&session, Download::Wire(wire) if wire.supports_offset_deltas()),
             compression: storage.pack_compression,
             threads: storage.pack_threads.unwrap_or_default(),
             ..Default::default()

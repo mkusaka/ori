@@ -148,35 +148,37 @@ fn fast_forward<H: HashKind>(
         pos = parent;
     };
     let boundary = history.get(pos)?.tree;
-    if merge {
-        let mut excluded = history.ancestors(&[base], None)?;
-        let mut pending = vec![start];
-        snapshots.clear();
-        while let Some(pos) = pending.pop() {
-            if !excluded.insert(pos) {
-                continue;
-            }
-            if snapshots.len() == 8192 {
-                return Ok(None);
-            }
-            let id = history.id(pos)?;
-            let row = history.get(pos)?;
-            snapshots.push((id, row.tree));
-            pending.extend(row.parents.iter().rev().copied());
-        }
-    }
-    let (ids, mut trees): (_, Vec<_>) = snapshots.into_iter().map(|(id, tree)| (id, (tree, Some(boundary)))).unzip();
-    let mut plan = Objects { ids, ..Default::default() };
     let mut reader = store.reader();
-    let mut seen = HashSet::new();
     let mut have = HashSet::from([boundary]);
+    if merge {
+        let (commits, edges) = history.transfer_range(&[tip], &[base])?;
+        if commits.len() > 8192 {
+            return Ok(None);
+        }
+        snapshots.clear();
+        for pos in commits {
+            snapshots.push((history.id(pos)?, history.get(pos)?.tree));
+        }
+        // Every excluded parent has a peer-owned snapshot, even when a merge
+        // entered the advertised history well behind the first-parent base.
+        let mut excluded = HashSet::new();
+        crate::transfer::connect::mark_trees(
+            &mut reader,
+            edges.into_iter().filter_map(|edge| edge.tree).collect(),
+            &mut excluded,
+        )?;
+        have.extend(excluded.into_iter().map(|(id, _)| id));
+    }
+    let (ids, mut trees): (_, Vec<_>) = snapshots.into_iter().map(|(id, tree)| (id, (tree, Some(boundary), 0))).unzip();
+    let mut plan = Objects { ids, ..Default::default() };
+    let mut seen = HashSet::new();
     let mut added = Vec::new();
     let mut revisit = false;
     let (mut old, mut new) = (Vec::new(), Vec::new());
     let mut cached = None;
     // Finish paired directories first. A subtree under a new name may be
     // present in a different changed directory, even in a partial clone.
-    while let Some((id, prior)) = trees.pop().or_else(|| if revisit { None } else { added.pop() }) {
+    while let Some((id, prior, prefix)) = trees.pop().or_else(|| if revisit { None } else { added.pop() }) {
         if have.contains(&id) || !seen.insert(id) {
             continue;
         }
@@ -188,6 +190,9 @@ fn fast_forward<H: HashKind>(
                 Ok(ObjectKind::Tree) => {
                     cached = prior;
                     plan.bases.push(other);
+                    if prefix != 0 {
+                        plan.names.entry(other).or_insert(prefix);
+                    }
                     // Mark the whole level, including removed and trailing entries.
                     // A gitlink names a commit in another repository, not a HAVE.
                     for entry in TreeIter::<H>::new(&old) {
@@ -208,6 +213,9 @@ fn fast_forward<H: HashKind>(
             }
         }
         plan.ids.push(id);
+        if prefix != 0 {
+            plan.names.entry(id).or_insert(prefix);
+        }
         match reader.read(&id, &mut new) {
             Ok(ObjectKind::Tree) => (),
             Ok(_) => return Err(Error::corrupt("expected tree")),
@@ -231,12 +239,17 @@ fn fast_forward<H: HashKind>(
                 left = before.next().transpose()?;
             }
             let other = left.filter(|e| compare(e).is_eq() && e.item.mode != 0o160000).map(|e| e.item.id);
+            let path = crate::pack_objects::name_hash(prefix, right.name);
             if right.item.mode == DIRECTORY {
                 let pending = if other.is_some() { &mut trees } else { &mut added };
-                pending.push((right.item.id, other));
+                pending.push((right.item.id, other, crate::pack_objects::name_hash(path, b"/")));
             } else if seen.insert(right.item.id) {
                 plan.ids.push(right.item.id);
-                plan.bases.extend(other);
+                plan.names.entry(right.item.id).or_insert(path);
+                if let Some(other) = other {
+                    plan.bases.push(other);
+                    plan.names.entry(other).or_insert(path);
+                }
             }
         }
     }

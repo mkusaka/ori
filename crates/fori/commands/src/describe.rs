@@ -3,7 +3,8 @@ use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_history::{History, Peel, Tag, peel};
 use fori_odb::ObjectStore;
 use fori_repo::Pattern;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -221,34 +222,79 @@ fn nearest<'a, H: HashKind>(
     if o.always && map.values().all(|name| !eligible(&name)) {
         return Ok(None);
     }
-    let walk = history.walk(&[tip], fori_history::Options { first_parent: o.first_parent, ..Default::default() })?;
-    let mut candidates = Vec::new();
+    let start = history.position(tip)?;
+    let mut marks = HashMap::from([(start, 0u32)]);
+    let mut queue = BinaryHeap::from([(history.get(start)?.time, Reverse(0), start)]);
+    let mut candidates = Vec::<(&Name, usize)>::new();
     let mut unannotated = false;
-    for (depth, id) in walk.enumerate() {
-        let id = id?;
-        if let Some(name) = map.get(&id) {
-            if !eligible(&name) {
-                unannotated = true;
-                continue;
+    let mut annotated = false;
+    let mut visited = 0;
+    let mut chosen = None;
+    let mut unpainted = HashSet::new();
+    let mut parents = Vec::new();
+    let limit = o.candidates.min(map.len());
+    while let Some((_, _, pos)) = queue.pop() {
+        let mut flags = marks[&pos];
+        if chosen.is_none() && candidates.len() == limit {
+            // Rank at the cutoff, then finish only the winning candidate's depth.
+            let best = (0..limit).min_by_key(|&i| candidates[i].1).unwrap_or_default();
+            chosen = Some(best);
+            unpainted.extend(queue.iter().filter_map(|&(_, _, p)| (marks[&p] & (1 << best) == 0).then_some(p)));
+        }
+        if let Some(best) = chosen {
+            if flags & (1 << best) == 0 {
+                candidates[best].1 += 1;
+                unpainted.remove(&pos);
+            } else if unpainted.is_empty() {
+                break;
             }
-            if o.first_parent {
-                return Ok(Some((name, depth)));
+        } else {
+            if let Some(name) = map.get(&history.id(pos)?) {
+                if eligible(&name) {
+                    if o.first_parent {
+                        return Ok(Some((name, visited)));
+                    }
+                    flags |= 1 << candidates.len();
+                    marks.insert(pos, flags);
+                    candidates.push((name, visited));
+                    annotated |= name.rank.0 == 2;
+                } else {
+                    unannotated = true;
+                }
             }
-            candidates.push((id, name));
-            if candidates.len() == o.candidates || candidates.len() == map.len() {
+            for (i, (_, depth)) in candidates.iter_mut().enumerate() {
+                *depth += usize::from(flags & (1 << i) == 0);
+            }
+            if annotated
+                && queue.is_empty()
+                && let Some(depth) = candidates.iter().map(|c| c.1).min()
+                && candidates.iter().enumerate().all(|(i, c)| c.1 != depth || flags & (1 << i) != 0)
+            {
                 break;
             }
         }
-    }
-    // Distance is the size of tag..tip, not the length of a shortest path.
-    // Preserve date-walk order on ties.
-    let mut best = None;
-    for (base, name) in candidates {
-        let depth = history.ahead_behind(tip, base)?.ahead;
-        if best.is_none_or(|(_, previous)| depth < previous) {
-            best = Some((name, depth));
+        visited += 1;
+        parents.clear();
+        parents.extend(history.get(pos)?.parents.iter().take(if o.first_parent { 1 } else { usize::MAX }).copied());
+        for &parent in &parents {
+            let order = marks.len();
+            let before = marks.entry(parent);
+            let new = matches!(before, std::collections::hash_map::Entry::Vacant(_));
+            let paint = before.or_default();
+            *paint |= flags;
+            if new {
+                queue.push((history.get(parent)?.time, Reverse(order), parent));
+            }
+            if let Some(best) = chosen {
+                if *paint & (1 << best) != 0 {
+                    unpainted.remove(&parent);
+                } else if new {
+                    unpainted.insert(parent);
+                }
+            }
         }
     }
+    let best = chosen.map(|i| candidates[i]).or_else(|| candidates.into_iter().min_by_key(|c| c.1));
     if best.is_none() && !o.always {
         return Err(Error::invalid(if unannotated {
             format!("No annotated tags can describe '{tip}'.\nHowever, there were unannotated tags: try --tags.")

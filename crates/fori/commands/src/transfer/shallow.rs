@@ -264,6 +264,8 @@ impl<H: HashKind> Boundary<H> {
         let mut bodies = Duration::ZERO;
         let mut links = Duration::ZERO;
         let mut trees = 0usize;
+        let mut commits = 0usize;
+        let mut blobs = 0usize;
         let mut tree_bytes = 0usize;
         let mut inherited_trees = 0usize;
         let mut negative_edges = 0usize;
@@ -303,6 +305,10 @@ impl<H: HashKind> Boundary<H> {
                 }
                 kind
             };
+            if detail {
+                commits += usize::from(kind == ObjectKind::Commit);
+                blobs += usize::from(kind == ObjectKind::Blob);
+            }
             if kind != ObjectKind::Blob {
                 let start = detail.then(Instant::now);
                 let actual =
@@ -377,6 +383,8 @@ impl<H: HashKind> Boundary<H> {
             fori_core::trace::number("fetch", "walk_body_ns", bodies.as_nanos());
             fori_core::trace::number("fetch", "walk_links_ns", links.as_nanos());
             fori_core::trace::number("fetch", "walk_trees", trees);
+            fori_core::trace::number("fetch", "walk_commits", commits);
+            fori_core::trace::number("fetch", "walk_blobs", blobs);
             fori_core::trace::number("fetch", "walk_tree_bytes", tree_bytes);
             fori_core::trace::number("fetch", "walk_seed_trees", negative_trees.len());
             fori_core::trace::number("fetch", "walk_negative_edges", negative_edges);
@@ -410,6 +418,7 @@ impl<H: HashKind> Boundary<H> {
             parents: HashMap::new(),
             pending_blobs: None,
             external: false,
+            deferred: None,
         }
     }
     pub(super) fn verify_frontier(
@@ -530,6 +539,7 @@ pub(crate) struct Links<'a, H: HashKind> {
     parents: HashMap<Id<H>, Id<H>>,
     pending_blobs: Option<HashSet<Id<H>>>,
     pub(super) external: bool,
+    pub(super) deferred: Option<HashSet<(Id<H>, ObjectKind)>>,
 }
 impl<H: HashKind> Links<'_, H> {
     pub(super) fn batch_blobs(&mut self) {
@@ -588,6 +598,10 @@ impl<H: HashKind> Connectivity<H> for Links<'_, H> {
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
         // The resolver calls check only for links outside the resolved pack.
         self.external = true;
+        if let Some(deferred) = &mut self.deferred {
+            deferred.insert((*id, expected));
+            return Ok(());
+        }
         if expected == ObjectKind::Blob
             && let Some(pending) = &mut self.pending_blobs
             && pending.len() < 65_536

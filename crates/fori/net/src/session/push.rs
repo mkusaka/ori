@@ -227,6 +227,11 @@ impl<H: HashKind> Session<H> {
         self
     }
 
+    /// Use offset deltas only when the peer advertises them.
+    pub fn supports_offset_deltas(&self) -> bool {
+        self.caps.ofs_delta
+    }
+
     pub fn supports_push_options(&self) -> bool {
         self.caps.push_options
     }

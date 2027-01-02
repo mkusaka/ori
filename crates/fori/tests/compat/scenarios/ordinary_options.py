@@ -2494,6 +2494,26 @@ def shortlog_groups(r):
     yield step('shortlog', '-n', '--no-such-option')
 
 
+def describe_frontier(r):
+    seed(r)
+    r.setup('tag', '-a', 'root', '-m', 'release')
+    r.setup('branch', 'other')
+    r.setup('commit', '--allow-empty', '-qm', 'main start')
+    r.setup('tag', 'main-light')
+    r.setup('commit', '--allow-empty', '-qm', 'main tip')
+    r.setup('checkout', '-q', 'other')
+    r.setup('commit', '--allow-empty', '-qm', 'other start')
+    r.setup('commit', '--allow-empty', '-qm', 'other middle')
+    r.setup('tag', '-a', 'other-release', '-m', 'release')
+    r.setup('commit', '--allow-empty', '-qm', 'other tip')
+    r.setup('checkout', '-q', 'main')
+    r.setup('merge', '--no-ff', '-qm', 'join', 'other')
+    for flags in ((), ('--tags',), ('--tags', '--candidates=1'), ('--tags', '--candidates=2'),
+                  ('--tags', '--first-parent')):
+        yield step('describe', *flags, 'HEAD', 'HEAD^', 'HEAD^2')
+    yield step('log', '-3', '--format=%(describe:tags)')
+
+
 def describe_options(r):
     seed(r)
     r.setup('tag', '-a', 'v1', '-m', 'release')
@@ -4711,4 +4731,5 @@ cases = {'options.end-of-options': end_of_options,
          'ordinary.reset-sequence': operation('cherry-pick', True),
          'ordinary.attached-tag': attached_tag, 'ordinary.directory': directory_listing,
          'ordinary.shortlog-groups': shortlog_groups,
-         'ordinary.describe': describe_options}
+         'ordinary.describe': describe_options,
+         'ordinary.describe-frontier': describe_frontier}

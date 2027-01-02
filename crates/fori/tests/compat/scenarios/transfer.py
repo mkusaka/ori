@@ -3145,6 +3145,62 @@ def hidden_head(r, detached=False):
     r.setup(*client, 'fsck', '--full', '--strict')
 
 
+def fetch_ref_connectivity(r, missing):
+    seed(r)
+    r.write('old', b'old content\n')
+    r.setup('add', 'old')
+    r.setup('commit', '-qm', 'base')
+    base = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'local descendant')
+    client = ('-C', '../client')
+    if missing == 'alternate':
+        r.setup('clone', '-q', '--bare', '--no-hardlinks', '.', '../donor')
+        r.setup('-C', '../donor', 'config', '--remove-section', 'remote.origin')
+        r.setup('clone', '-q', '--shared', '--no-checkout', '../donor', '../client')
+        r.write('../client/.git/objects/info/alternates', b'../../../donor/objects\n')
+        r.setup(*client, 'symbolic-ref', '--delete', 'refs/remotes/origin/HEAD')
+        r.setup(*client, 'update-ref', '-d', 'refs/remotes/origin/main')
+        r.setup(*client, 'update-ref', '-d', 'refs/heads/main')
+    else:
+        r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
+        r.setup(*client, 'commit-graph', 'write', '--reachable')
+    r.setup(*client, 'remote', 'set-url', 'origin', '../repo')
+    r.setup('checkout', '-q', '-b', 'incoming', base)
+    oid = r.setup('rev-parse', 'HEAD:old').decode().strip()
+    old = f'objects/{oid[:2]}/{oid[2:]}'
+    dot = r.base/'client/.git'
+    old_store = r.base/'donor' if missing == 'alternate' else dot
+    if missing in ('trusted', 'alternate'):
+        (old_store/old).unlink()
+    r.write('newdir/file', b'new content\n')
+    r.setup('add', 'newdir')
+    r.setup('commit', '-qm', 'new tree')
+    r.setup('commit', '--allow-empty', '-qm', 'new tip')
+    chosen = {name: r.setup('rev-parse', spec).strip()
+              for name, spec in [('tip','HEAD'), ('commit','HEAD^'), ('root','HEAD:'),
+                                 ('tree','HEAD:newdir'), ('blob','HEAD:newdir/file')]}
+    source = 'refs/heads/incoming'
+    if missing == 'tag':
+        r.setup('tag', '-a', '-m', 'inner', 'inner')
+        r.setup('-c', 'advice.nestedTag=false', 'tag', '-a', '-m', 'outer', 'outer', 'inner')
+        chosen['outer'] = r.setup('rev-parse', 'refs/tags/outer').strip()
+        source = 'refs/tags/outer'
+    r.write('.git/subset.pack', r.setup('pack-objects', '--stdout', data=b''.join(
+        oid+b'\n' for name, oid in chosen.items() if name != missing)))
+    r.write('.git/subset', b'#!/bin/sh\ncat >/dev/null\ncat subset.pack\n').chmod(0o755)
+    upload = 'git -c uploadpack.packObjectsHook=./subset upload-pack'
+    dest = 'refs/test/incoming'
+    before = r.setup(*client, 'for-each-ref')
+    yield step(*client, '-c', 'fetch.unpackLimit=1', 'fetch', '--no-tags', '--upload-pack='+upload,
+               'origin', source+':'+dest)
+    if missing in ('trusted', 'alternate'):
+        assert r.setup(*client, 'rev-parse', dest).strip() == chosen['tip']
+        assert not (old_store/old).exists() and not (dot/old).exists()
+        (old_store/old).write_bytes((r.root/'.git'/old).read_bytes())
+    else:
+        assert r.setup(*client, 'for-each-ref') == before
+
+
 def unrelated_boundary(r):
     seed(r)
     r.write('same/sub/leaf', b'unchanged\n')
@@ -19598,6 +19654,8 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.hidden-head': hidden_head,
          'fetch.hidden-detached': lambda r: hidden_head(r, detached=True),
          'fetch.unrelated-boundary': unrelated_boundary,
+         **{f'fetch.ref-connectivity-{kind}': (lambda r, k=kind: fetch_ref_connectivity(r, k))
+            for kind in ('commit', 'tree', 'blob', 'tag', 'trusted', 'alternate')},
          'fetch.incomplete-tip': incomplete_tip, 'fetch.external-tree': external_tree,
          'fetch.external-tree-promisor': lambda r: external_tree(r, partial=True),
          'fetch.depth-external-tree': lambda r: external_tree(r, shallow=True),
