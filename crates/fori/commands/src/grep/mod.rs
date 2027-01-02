@@ -416,7 +416,7 @@ impl<H: HashKind> Search<'_, H> {
         {
             return Ok(None);
         }
-        let mut files = Cleaner::new(self.repo, image)?;
+        let mut files = crate::cleaner(self.repo, image)?;
         let Some(file) = files.stat(path)? else { return Ok(None) };
         let policy = self.repo.policies()?.stat;
         let empty = entry.id == fori_core::hash_object(ObjectKind::Blob, b"")?;
@@ -464,7 +464,7 @@ impl<H: HashKind> Search<'_, H> {
                 kind.binary = Some(false);
             } else if self.repo.layout.worktree.is_some() {
                 let empty = Image::<H>::empty();
-                let mut attrs = Cleaner::new(self.repo, &empty)?;
+                let mut attrs = crate::cleaner(self.repo, &empty)?;
                 kind = self.kind(attrs.checkout_attributes(&path)?, &mut cache)?;
             }
         }
@@ -546,7 +546,7 @@ impl<H: HashKind> Search<'_, H> {
                 if entry.flags.assume_valid {
                     let files = match &mut probe {
                         Some(files) => files,
-                        None => probe.insert(Cleaner::new(self.repo, image)?),
+                        None => probe.insert(crate::cleaner(self.repo, image)?),
                     };
                     if files.stat(entry.path)?.is_none() {
                         continue;

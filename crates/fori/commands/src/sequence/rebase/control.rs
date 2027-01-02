@@ -914,7 +914,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8], am_only: b
             )
         })
     {
-        super::fold::resume(&objects, tip, b"", &mut chain.picks, crate::config::editor::comment(ctx)?)?;
+        let sign = super::fold::signature(&machine, ctx)?;
+        super::fold::resume(&objects, tip, b"", &mut chain.picks, crate::config::editor::comment(ctx)?, &sign)?;
     }
     let mut retry = None;
     if amend.is_none()
@@ -924,7 +925,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8], am_only: b
     {
         // A checkout obstruction reschedules the command after it has
         // already joined the current combination message.
-        let messages = super::fold::retry_squash(&objects, tip, fixups, pick.source)?;
+        let messages =
+            super::fold::retry_squash(&objects, tip, fixups, pick.source, &super::fold::signature(&machine, ctx)?)?;
         pick.plan.text = messages.render(crate::config::editor::comment(ctx)?);
         retry = Some(messages);
         pick.mode = super::fold::Mode::CombinedSquash;
@@ -937,7 +939,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8], am_only: b
         && !finish_fold
         && let (Some(&first), Some(rows)) = (folding.first(), prior)
     {
-        super::fold::resume(&objects, first, rows, &mut chain.picks, crate::config::editor::comment(ctx)?)?;
+        let sign = super::fold::signature(&machine, ctx)?;
+        super::fold::resume(&objects, first, rows, &mut chain.picks, crate::config::editor::comment(ctx)?, &sign)?;
     }
     if skip {
         crate::rerere::run(ctx, &["clear".into()])?;

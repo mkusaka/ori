@@ -478,7 +478,7 @@ fn collect<H: HashKind>(
             return Err(Error::unsupported("commit preview with sparse index"));
         }
         if !base.index.racy().is_empty() {
-            let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
+            let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
             working::preflight_observed(&base, &mut cleaner)?;
         }
     }

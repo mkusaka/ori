@@ -119,7 +119,8 @@ pub(super) fn reload<H: HashKind>(
     // The edited HEAD, not a pick in the remaining todo, starts this fold group.
     if steps.first().is_some_and(|s| s.mode.edits_fold()) && super::starts_fold(&journal, completed.saturating_add(1))?
     {
-        super::fold::resume(machine.objects, head, b"", &mut chain.picks, crate::config::editor::comment(ctx)?)?;
+        let sign = super::fold::signature(machine, ctx)?;
+        super::fold::resume(machine.objects, head, b"", &mut chain.picks, crate::config::editor::comment(ctx)?, &sign)?;
     }
     super::merge::preflight::target(ctx, machine.objects, tree, chain.end.tree, Some(&chain.pending))?;
     Ok(Some(Replacement { journal, chain }))

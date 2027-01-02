@@ -7,7 +7,7 @@ use fori_diff::{DIRECTORY, ReadTrees, TreeIter};
 use fori_index::{Entry, SparseWriter, StatData};
 
 pub(crate) fn materialized_directory<H: HashKind>(ctx: &Context<'_>, base: &Snapshot<H>) -> Result<bool> {
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
     for slot in base.index.slots() {
         if let Some(path) = base.index.path(slot)?.strip_suffix(b"/")
             && cleaner.stat_cached(path)?.is_some_and(|file| file.mode & 0o170000 == DIRECTORY)

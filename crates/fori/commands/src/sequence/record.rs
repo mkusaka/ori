@@ -95,7 +95,7 @@ fn template<H: HashKind>(
     } else if ctx.repo.layout.git_dir.join("sequencer/todo").exists() {
         text.extend_from_slice(b"# Revert currently in progress.\n#\n");
     }
-    super::resolution::changes(ctx, machine.objects, Some(tip), text)
+    super::resolution::changes(ctx, machine.objects, (!tip.is_null()).then_some(tip), text)
 }
 
 pub(super) struct Pending<'a, H: HashKind> {
@@ -213,7 +213,9 @@ pub(super) fn commit<H: HashKind>(
         return Ok(Progress::Stopped);
     }
     let committer = ctx.repo.config.committer()?;
-    let mut body = encode(tree, &[ready.tip], &author, &committer, &text);
+    // An unborn branch gets a commit without a parent.
+    let born = (!ready.tip.is_null()).then_some(ready.tip);
+    let mut body = encode(tree, born.as_slice(), &author, &committer, &text);
     if let Some(key) = machine.opts.signing.as_deref()
         && !signed::<H>(ctx, &mut body, key, edited)?
     {
@@ -225,7 +227,7 @@ pub(super) fn commit<H: HashKind>(
     let head = RefName::new(b"HEAD")?;
     let edit = Edit {
         name: head,
-        expected: Expected::Id(ready.tip),
+        expected: born.map_or(Expected::Missing, Expected::Id),
         change: Change::Set(id),
         follow: Follow::Dereference,
         message: &log,
@@ -258,7 +260,7 @@ pub(super) fn commit<H: HashKind>(
     let show_author = if edited && machine.action == Action::Revert { b"".as_slice() } else { &author };
     let mut subject = Vec::new();
     crate::pretty::commit_subject(&text, &mut subject);
-    Summary { old: Some(ready.tree), tree, id, author: show_author, title: &subject }.show(
+    Summary { old: born.map(|_| ready.tree), tree, id, author: show_author, title: &subject }.show(
         ctx,
         machine.objects,
         checkout,

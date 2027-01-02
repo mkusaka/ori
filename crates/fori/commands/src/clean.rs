@@ -187,7 +187,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
                 continue;
             }
             let path = std::ffi::OsStr::from_bytes(e.path);
-            if fori_work::Cleaner::new(&ctx.repo, &base.index)?.stat(e.path)?.is_some() {
+            if crate::cleaner(&ctx.repo, &base.index)?.stat(e.path)?.is_some() {
                 continue;
             }
             data.clear();
@@ -364,7 +364,7 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     // A collapsed directory could have appeared during enumeration. Its
     // children are not explicit index entries, so never unlink from that plan.
     if !reports.is_empty() && base.index.has_sparse_directories() {
-        let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+        let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
         for slot in base.index.slots() {
             if let Some(dir) = base.index.path(slot)?.strip_suffix(b"/")
                 && cleaner.stat_cached(dir)?.is_some()

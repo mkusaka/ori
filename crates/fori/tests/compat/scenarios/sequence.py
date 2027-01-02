@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from . import cat, seed, step
+from . import cat, diff, seed, step
 
 
 def merge_file(r):
@@ -8051,6 +8051,46 @@ def fixup_of_fixup(r):
     yield cat
 
 
+
+def unborn_pick(r):
+    """A pick onto a branch without commits makes its first commit."""
+    seed(r)
+    r.setup('switch', '-q', '--orphan', 'unborn')
+    yield step('cherry-pick', 'main')
+    yield cat
+
+
+def signed_replacement(r):
+    """--signoff also signs the message that fixup -C puts in place."""
+    seed(r)
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    r.write('a', b'third\n')
+    r.setup('commit', '-qam', 'amend! second', '-m', 'reworded')
+    r.write('a', b'fourth\n')
+    r.setup('commit', '-qam', 'squash! second', '-m', 'and more')
+    r.env['GIT_EDITOR'] = 'cp "$1" seen; :'
+    yield step('rebase', '-ki', '--autosquash', '--signoff', 'HEAD~3')
+    yield step('log', '--format=%B')
+
+
+
+def octopus_autostash(r):
+    """An octopus merge saves local edits of a path it has to move."""
+    lines = [b'%d\n' % i for i in range(1, 10)]
+    r.write('file', b''.join(lines))
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'base')
+    for number, at in enumerate((0, 4, 8), 1):
+        r.setup('switch', '-qc', 'c%d' % number, 'main')
+        r.write('file', b''.join(lines[:at] + [b'c%d\n' % number] + lines[at + 1:]))
+        r.setup('commit', '-qam', 'c%d' % number)
+    r.setup('switch', '-q', 'c1')
+    r.write('file', b''.join([b'c1\n'] + lines[1:8] + [b'local\n']))
+    yield step('merge', '--autostash', '-q', 'c2', 'c3')
+    yield diff
+
+
 cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
             ('ff', 'ffstash', 'ffkeep', 'div', 'divstash', 'divkeep', 'pick', 'revert', 'rebase', 'rebasestash')},
          **{'merge.squash-autostash-' + mode: squash_autostash(mode) for mode in ('ff', 'div', 'conflict')},
@@ -8737,7 +8777,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.promised-pick': promised_replay('cherry-pick'),
          'sequence.promised-revert': promised_replay('revert'),
          'merge.blocked-cache': merge_blocked_cache,
-         'merge.unborn': unborn_merge, 'sequence.fixup-of-fixup': fixup_of_fixup,
+         'merge.unborn': unborn_merge, 'sequence.fixup-of-fixup': fixup_of_fixup, 'sequence.unborn-pick': unborn_pick, 'sequence.octopus-autostash': octopus_autostash,
+         'sequence.signed-replacement': signed_replacement,
          **{'sequence.restore-conflict-' + action: restore_conflict(action) for action in ('ff', 'merge', 'rebase')},
          'merge.pending': pending, 'merge.conflict': conflict, 'merge.quit': quit_merge,
          'merge.driver-failure': driver_failure, 'merge-tree.rename-collision': rename_collision,

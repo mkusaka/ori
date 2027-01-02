@@ -11,7 +11,7 @@ use crate::{
 };
 use fori_core::{Error, Format, HashKind, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
 use fori_repo::{Hooks, Ignore, Repository};
-use fori_work::{Cleaner, checkout::Worktree};
+use fori_work::checkout::Worktree;
 use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
@@ -250,7 +250,7 @@ pub(crate) fn move_link<H: HashKind>(
     let mut relocations = Vec::new();
     let mut refresh = Vec::new();
     let mut missing = Vec::new();
-    let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
     if manifest.is_some_and(|m| m.mode != 0o100644)
         || manifest.is_some_and(|e| e.flags.skip_worktree || e.flags.assume_valid || e.flags.intent_to_add)
         || cleaner.would_convert(b".gitmodules")?
@@ -258,6 +258,7 @@ pub(crate) fn move_link<H: HashKind>(
         return Err(Error::unsupported("modified or special submodule move"));
     }
     index::preflight_racy(&base, &mut cleaner)?;
+    drop(cleaner);
     for (from, dest) in links {
         let (from, dest) = (from.as_slice(), dest.as_slice());
         let destination = root.join(OsStr::from_bytes(dest));
@@ -575,7 +576,7 @@ impl Add<'_> {
         {
             return Err(Error::unsupported("submodule add configuration"));
         }
-        let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
+        let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
         if cleaner.would_convert(b".gitmodules")? {
             return Err(Error::unsupported("converted .gitmodules"));
         }

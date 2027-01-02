@@ -142,12 +142,15 @@ pub(super) fn trailers<H: HashKind>(
         crate::commit::trailer(text, &line, config);
     }
     if machine.opts.signoff {
-        let identity = config.committer()?;
-        let who = crate::pretty::Person::parse(&identity, b"");
-        let line = [b"Signed-off-by: ".as_slice(), who.name, b" <", who.email, b">\n"].concat();
-        crate::commit::trailer(text, &line, config);
+        crate::commit::trailer(text, &signoff_line(config)?, config);
     }
     Ok(())
+}
+
+pub(super) fn signoff_line(config: &fori_repo::Config) -> Result<Vec<u8>> {
+    let identity = config.committer()?;
+    let who = crate::pretty::Person::parse(&identity, b"");
+    Ok([b"Signed-off-by: ".as_slice(), who.name, b" <", who.email, b">\n"].concat())
 }
 
 // Advice wording from Git sequencer.c:print_advice.

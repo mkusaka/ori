@@ -12,7 +12,6 @@ use fori_diff::{
     merge::{Merged, Stages},
 };
 use fori_odb::ObjectStore;
-use fori_work::Cleaner;
 use std::collections::BTreeMap;
 
 pub(super) fn apply<H: HashKind>(
@@ -51,7 +50,7 @@ pub(super) fn apply<H: HashKind>(
         }
     }
     let empty = fori_index::Image::<H>::empty();
-    let mut work = Cleaner::new(&ctx.repo, &empty)?;
+    let mut work = crate::cleaner(&ctx.repo, &empty)?;
     let mut body = Vec::new();
     if !merge::checkout::automatic(ctx, objects, ours, &mut merged, paths)? {
         return Ok(false);

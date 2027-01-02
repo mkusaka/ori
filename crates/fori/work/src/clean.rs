@@ -31,7 +31,7 @@ pub enum ObservedRead {
 }
 
 type Previous<'a> = (&'a crate::checkout::Worktree, &'a HashSet<Vec<u8>>);
-type Reader<H> = fn(&Id<H>, &mut Vec<u8>) -> Result<()>;
+type Reader<'a, H> = Box<dyn FnMut(&Id<H>, &mut Vec<u8>) -> Result<()> + 'a>;
 type ObjectReader<'a, H> = &'a (dyn Fn(&Id<H>, &mut Vec<u8>) -> Result<fori_core::ObjectKind> + Sync);
 struct RuleLookup<'a, H: HashKind> {
     source: crate::snapshot::Source<'a, H>,
@@ -42,7 +42,7 @@ struct Directory {
     fd: OwnedFd,
     identity: Option<fs::Stat>,
 }
-pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
+pub struct Cleaner<'a, H: HashKind, F = Reader<'a, H>> {
     blobs: F,
     scratch: Vec<u8>,
     filters: crate::process::Filters,
@@ -62,7 +62,7 @@ pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
 }
 impl<'a, H: HashKind> Cleaner<'a, H> {
     pub fn new(repo: &'a Repository, index: &'a Index<H>) -> Result<Self> {
-        Self::with_blobs(repo, index, |_, _| Err(Error::unsupported("index blob reader required")))
+        Self::with_blobs(repo, index, Box::new(|_, _| Err(Error::unsupported("index blob reader required"))))
     }
 }
 impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, H, F> {

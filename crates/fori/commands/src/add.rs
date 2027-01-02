@@ -681,7 +681,7 @@ fn patterned<H: HashKind>(
         }
         if let Some(path) = parsed.add_fallback(i) {
             let name = path.strip_suffix(b"/").unwrap_or(path);
-            let file = if name.is_empty() { None } else { Cleaner::new(&ctx.repo, &base.index)?.stat(name)? };
+            let file = if name.is_empty() { None } else { crate::cleaner(&ctx.repo, &base.index)?.stat(name)? };
             let directory = file.is_some_and(|f| f.mode & 0o170000 == 0o040000);
             if name.is_empty() || directory || file.is_some() && !path.ends_with(b"/") {
                 if opts.update && !opts.resolved && !opts.ignore_errors {
@@ -710,7 +710,7 @@ fn patterned<H: HashKind>(
             if RepoPath::new(name).is_err() {
                 continue;
             }
-            let Some(file) = Cleaner::new(&ctx.repo, &base.index)?.stat(name)? else { continue };
+            let Some(file) = crate::cleaner(&ctx.repo, &base.index)?.stat(name)? else { continue };
             let directory = file.mode & 0o170000 == 0o040000;
             if prefix.ends_with(b"/") && !directory {
                 continue;
@@ -912,7 +912,7 @@ pub(super) fn ignored_path<'a, H: HashKind>(
     directory: bool,
 ) -> Result<Option<&'a [u8]>> {
     let mut rules = fori_repo::Ignore::open(&ctx.repo)?;
-    let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
     let mut data = Vec::new();
     for n in std::iter::once(0).chain(path.iter().enumerate().filter_map(|(n, &b)| (b == b'/').then_some(n))) {
         let dir = path.get(..n).ok_or_else(|| Error::invalid("ignore parent"))?;

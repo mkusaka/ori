@@ -268,7 +268,7 @@ fn batch<H: HashKind>(
     rebuild: bool,
 ) -> Result<ExitStatus> {
     let root = ctx.root()?.to_owned();
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
     let rules = crate::sparse_checkout::Rules::open(ctx)?;
     let names: std::collections::HashSet<_> = selected.iter().map(|item| item.from).collect();
     for Candidate { from, .. } in &selected {
@@ -454,7 +454,7 @@ fn directory_updates<H: HashKind>(
     let mut links = Vec::new();
     let policy = working::policy(ctx)?;
     let mut path = dest.to_vec();
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, index)?;
     let materialized = ctx.repo.config.boolean("core.sparsecheckout", false)?
         && !ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
     for pos in entries {
@@ -583,7 +583,7 @@ fn rename<H: HashKind>(
     flags.skip_worktree = false;
     updates.push(from, working::Action::Remove);
     updates.push(dest, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
     crate::working::preflight_racy(&base, &mut cleaner)?;
     let original = stat.metadata;
     let policy = working::policy(ctx)?;

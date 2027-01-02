@@ -139,11 +139,20 @@ pub(super) struct Messages {
     replace: usize,
     squash: bool,
     edit: bool,
+    /// The `--signoff` line, or empty.
+    sign: Vec<u8>,
 }
 
 impl Messages {
-    fn new(base: &[u8]) -> Self {
-        Self { parts: vec![(Mode::Pick, base.to_vec())], commands: Vec::new(), replace: 0, squash: false, edit: false }
+    fn new(base: &[u8], sign: &[u8]) -> Self {
+        Self {
+            parts: vec![(Mode::Pick, base.to_vec())],
+            commands: Vec::new(),
+            replace: 0,
+            squash: false,
+            edit: false,
+            sign: sign.to_vec(),
+        }
     }
 
     fn push<H: HashKind>(&mut self, mode: Mode, id: Id<H>, msg: &[u8]) {
@@ -161,7 +170,12 @@ impl Messages {
             _ => b"fixup ",
         });
         self.commands.extend_from_slice(id.hex().as_bytes());
-        self.parts.push((mode, msg.to_vec()));
+        let mut msg = msg.to_vec();
+        // Git sequencer.c:append_squash_message signs a replacement message.
+        if !self.sign.is_empty() && !self.squash && matches!(mode, Mode::Replace | Mode::EditFixup) {
+            crate::commit::trailer(&mut msg, &self.sign, &Default::default());
+        }
+        self.parts.push((mode, msg));
     }
 
     pub(super) fn render(&self, prefix: &[u8]) -> Vec<u8> {
@@ -229,8 +243,9 @@ pub(super) fn resume<H: HashKind>(
     prior: &[u8],
     picks: &mut [Pick<H>],
     prefix: &[u8],
+    sign: &[u8],
 ) -> Result<()> {
-    let messages = previous(objects, base, prior)?;
+    let messages = previous(objects, base, prior, sign)?;
     let count = picks
         .iter()
         .take_while(|p| matches!(p.mode, Mode::Squash | Mode::Fixup | Mode::Replace | Mode::EditFixup))
@@ -238,10 +253,10 @@ pub(super) fn resume<H: HashKind>(
     combine_group(objects, messages, picks.split_at_mut(count).0, prefix)
 }
 
-fn previous<H: HashKind>(objects: &ObjectStore<H>, base: Id<H>, prior: &[u8]) -> Result<Messages> {
+fn previous<H: HashKind>(objects: &ObjectStore<H>, base: Id<H>, prior: &[u8], sign: &[u8]) -> Result<Messages> {
     let mut raw = Vec::new();
     objects.read(&base, &mut raw)?;
-    let mut messages = Messages::new(Commit::<H>::parse(&raw)?.message());
+    let mut messages = Messages::new(Commit::<H>::parse(&raw)?.message(), sign);
     for row in prior.split(|&b| b == b'\n').filter(|_| !prior.is_empty()) {
         let (mode, hex) = if let Some(hex) = row.strip_prefix(b"fixup -c ") {
             (Mode::EditFixup, hex)
@@ -264,8 +279,9 @@ pub(super) fn retry_squash<H: HashKind>(
     head: Id<H>,
     prior: &[u8],
     source: Id<H>,
+    sign: &[u8],
 ) -> Result<Messages> {
-    let mut messages = previous(objects, head, prior)?;
+    let mut messages = previous(objects, head, prior, sign)?;
     let mut raw = Vec::new();
     objects.read(&source, &mut raw)?;
     messages.push(Mode::Squash, source, Commit::<H>::parse(&raw)?.message());
@@ -285,14 +301,14 @@ pub(super) fn stop<H: HashKind>(
     ctx: &crate::Context<'_>,
     objects: &ObjectStore<H>,
     head: Id<H>,
-    source: Id<H>,
-    mode: Mode,
+    (source, mode): (Id<H>, Mode),
     pending: &[Id<H>],
     last: bool,
+    sign: &[u8],
 ) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     objects.read(&head, &mut raw)?;
-    let mut messages = Messages::new(Commit::<H>::parse(&raw)?.message());
+    let mut messages = Messages::new(Commit::<H>::parse(&raw)?.message(), sign);
     objects.read(&source, &mut raw)?;
     messages.push(mode, source, Commit::<H>::parse(&raw)?.message());
     messages.stop(ctx, pending, last)
@@ -301,7 +317,12 @@ pub(super) fn stop<H: HashKind>(
 /// Intermediate amendments use the commented combination message verbatim.
 /// They have the same parents as the final amendment, so replacing their
 /// messages does not change any of the precomputed descendant links.
-pub(super) fn combine<H: HashKind>(objects: &ObjectStore<H>, picks: &mut [Pick<H>], prefix: &[u8]) -> Result<()> {
+pub(super) fn combine<H: HashKind>(
+    objects: &ObjectStore<H>,
+    picks: &mut [Pick<H>],
+    prefix: &[u8],
+    sign: &[u8],
+) -> Result<()> {
     for group in
         picks.chunk_by_mut(|_, next| matches!(next.mode, Mode::Squash | Mode::Fixup | Mode::Replace | Mode::EditFixup))
     {
@@ -313,7 +334,7 @@ pub(super) fn combine<H: HashKind>(objects: &ObjectStore<H>, picks: &mut [Pick<H
             Outcome::Commit(_, body) => Commit::<H>::parse(body)?.message(),
             _ => &base.plan.text,
         };
-        combine_group(objects, Messages::new(text), rest, prefix)?;
+        combine_group(objects, Messages::new(text, sign), rest, prefix)?;
     }
     Ok(())
 }
@@ -353,6 +374,13 @@ fn combine_group<H: HashKind>(
         }
     }
     Ok(())
+}
+
+pub(super) fn signature<H: HashKind>(machine: &super::Replay<'_, H>, ctx: &crate::Context<'_>) -> Result<Vec<u8>> {
+    if !machine.opts.signoff {
+        return Ok(Vec::new());
+    }
+    super::message::signoff_line(&ctx.repo.config)
 }
 
 pub(super) fn amend<H: HashKind>(

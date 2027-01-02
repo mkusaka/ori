@@ -242,7 +242,7 @@ fn refresh<H: HashKind>(
         return Err(changed());
     }
     if !base.index.racy().is_empty() {
-        let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+        let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
         crate::effects::index::preflight_racy(&base, &mut cleaner)?;
     }
     let mut updates = Updates::for_image(&base);

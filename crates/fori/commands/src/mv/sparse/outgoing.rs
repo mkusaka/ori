@@ -32,7 +32,7 @@ pub(super) fn move_out<H: HashKind>(
     let mut reader = objects.reader();
     let policy = working::policy(ctx)?;
     let advice = crate::colour::Advice::new(ctx, "advice.updateSparsePath", false)?;
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, index)?;
     let mut updates = working::Updates::for_image(&base);
     let mut names = Vec::new();
     let mut leaves = Vec::new();

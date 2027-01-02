@@ -52,7 +52,7 @@ pub(super) fn excludes<H: HashKind>(
     }
     if opts.per_directory.is_some() || opts.exclude && (opts.others || opts.ignored) {
         let mut data = Vec::new();
-        let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
+        let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
         for slot in base.index.slots() {
             let path = base.index.path(slot)?;
             let Some(prefix) = path.strip_suffix(b".gitignore") else { continue };

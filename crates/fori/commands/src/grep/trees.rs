@@ -172,7 +172,7 @@ impl<H: HashKind> Search<'_, H> {
             }
             // Explicit tree searches do not preload the index for attributes.
             let empty = Image::<H>::empty();
-            let mut attrs = Cleaner::new(self.repo, &empty)?;
+            let mut attrs = crate::cleaner(self.repo, &empty)?;
             self.blobs(paths, chunk, prefix, |path, cache| self.kind(attrs.checkout_attributes(path)?, cache), result)
         })
     }

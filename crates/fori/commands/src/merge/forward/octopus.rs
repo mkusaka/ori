@@ -330,6 +330,7 @@ pub(super) fn fold<H: HashKind>(
     (before, old): (Id<H>, Id<H>),
     heads: &[Id<H>],
     progress: &mut Vec<u8>,
+    autostash: bool,
 ) -> Result<(Merged<H>, Automatic<H>)> {
     let mut automatic = Automatic::default();
     let lines = std::mem::take(progress);
@@ -350,9 +351,13 @@ pub(super) fn fold<H: HashKind>(
     let mut data = Vec::new();
     let policy = crate::effects::index::policy(ctx)?;
     // Each read-tree refuses to move a path with an unstaged edit, even when a
-    // later head moves it back. A missing file may be replaced.
+    // later head moves it back. A missing file may be replaced. With
+    // `--autostash` the edits are saved before anything is checked out.
     let mut edited =
         |path: &[u8], current: Option<Item<H>>, cleaner: &mut fori_work::Cleaner<'_, H, _>| -> Result<bool> {
+            if autostash {
+                return Ok(false);
+            }
             let Some(entry) = cursor.get(path, 0)? else { return Ok(false) };
             if current != Some(Item { id: entry.id, mode: entry.mode }) || entry.mode == 0o160000 {
                 return Ok(false);

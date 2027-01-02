@@ -170,7 +170,7 @@ fn explicit<H: HashKind>(
     {
         return Err(Error::unsupported("sparse move obstruction"));
     }
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
     working::preflight_racy(&base, &mut cleaner)?;
     let mut dirty = false;
     if let Some(file) = actual {

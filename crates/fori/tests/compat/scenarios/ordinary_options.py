@@ -4473,6 +4473,32 @@ def stash_file_to_directory(r):
     yield step('stash', 'apply', '-q', '--index')
 
 
+
+def unknown_stash_and_signoff(r):
+    seed(r)
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'subject', '-m', 'Myfooter: x\nSome Trash')
+    r.setup('config', 'trailer.Myfooter.ifexists', 'add')
+    yield step('format-patch', '--stdout', '--signoff', '-1')
+    r.write('a', b'third\n')
+    r.setup('stash', '-q')
+    yield step('stash', 'show', '-p', '--invalid')
+
+
+
+def attributes_only_in_index(r):
+    """Rules of a deleted .gitattributes are still read from the index."""
+    r.write('.gitattributes', b'*.txt text eol=crlf\n')
+    r.write('a.txt', b'one\r\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'one')
+    (r.root/'.gitattributes').unlink()
+    yield step('mv', 'a.txt', 'c.txt')
+    yield step('read-tree', '--reset', 'HEAD')
+    r.write('new', b'new\n')
+    yield step('update-index', '--add', 'new')
+
+
 cases = {'options.end-of-options': end_of_options,
          'options.read-tree-unsafe-names': read_tree_unsafe_names,
          'options.magic-operands': magic_operands,
@@ -4785,6 +4811,8 @@ cases = {'options.end-of-options': end_of_options,
          'ordinary.big-file-threshold': big_file_threshold,
          'ordinary.ls-files-unknown': ls_files_unknown_option,
          'ordinary.stash-file-to-directory': stash_file_to_directory,
+         'ordinary.stash-unknown-and-signoff': unknown_stash_and_signoff,
+         'ordinary.index-attributes': attributes_only_in_index,
          'ordinary.reset-pick': operation('cherry-pick', False),
          'ordinary.reset-revert': operation('revert', False),
          'ordinary.reset-sequence': operation('cherry-pick', True),

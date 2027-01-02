@@ -11,6 +11,14 @@ const USAGE: &str = "usage: git stash show [-u | --include-untracked | --only-un
 
 ";
 
+fn unknown(flag: &std::ffi::OsStr) -> bool {
+    let Some(name) = flag.to_str().and_then(|f| f.strip_prefix("--")) else { return false };
+    let name = name.split('=').next().unwrap_or_default();
+    let name = name.strip_prefix("no-").unwrap_or(name);
+    // Also keeps abbreviations Git accepts.
+    !name.is_empty() && !include_str!("../log.options").contains(&format!("-{name}"))
+}
+
 enum Untracked {
     None,
     Include,
@@ -221,6 +229,11 @@ pub(super) fn run<H: HashKind>(
     }
     let diff = match diff_tree::LogDiff::parse(ctx, &flags) {
         Ok(diff) => diff,
+        // A word that is no option of Git's log is a usage error, not a missing feature.
+        Err(err) if matches!(err.reason(), fori_core::Reason::Unsupported(_)) && flags.iter().any(|f| unknown(f)) => {
+            eprint!("{USAGE}");
+            return Ok(ExitStatus::Usage);
+        }
         Err(err) => return diff_tree::option_error(err),
     };
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;

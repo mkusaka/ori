@@ -845,7 +845,7 @@ fn create_inner<H: HashKind>(
         {
             return Err(Error::unsupported("untracked stash selection outside the sparse cone"));
         }
-        crate::merge::preflight::sparse_paths(index, &rules, &mut fori_work::Cleaner::new(&ctx.repo, index)?)?;
+        crate::merge::preflight::sparse_paths(index, &rules, &mut crate::cleaner(&ctx.repo, index)?)?;
     }
     // A committed hook can redirect the slot to a branch with the same ID.
     let verify_saved = |ctx: &Context<'_>, stash| {

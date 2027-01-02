@@ -194,7 +194,7 @@ fn diff<H: HashKind>(ctx: &mut Context<'_>, entries: Pending<H>) -> Result<()> {
     use fori_diff::text::{Options, Unified, Workspace};
     let cache = ctx.repo.layout.common_dir.join("rr-cache");
     let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &image.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &image.index)?;
     let mut workspace = Workspace::default();
     let options = Unified {
         diff: Options { indent_heuristic: false, ..Default::default() },
@@ -243,7 +243,7 @@ fn forget<H: HashKind>(ctx: &Context<'_>, paths: &[OsString]) -> Result<()> {
             *group.get_mut(usize::from(n)).ok_or_else(corrupt)? = Some((entry.mode, entry.id));
         }
     }
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &image.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &image.index)?;
     let objects = ctx.objects::<H>()?;
     let mut parser = Normalizer::default();
     let mut merger = Merger::default();

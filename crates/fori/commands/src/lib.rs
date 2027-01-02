@@ -149,6 +149,26 @@ mod working;
 mod worktree;
 mod write_tree;
 
+/// A cleaner that can read a `.gitattributes` that only the index still has.
+/// The object store is opened when such a file is first asked for.
+fn cleaner<'a, H: HashKind>(
+    repo: &'a Repository,
+    index: &'a fori_index::Index<H>,
+) -> Result<fori_work::Cleaner<'a, H>> {
+    let mut store = None;
+    let read = move |id: &fori_core::Id<H>, out: &mut Vec<u8>| {
+        let store = match &mut store {
+            Some(store) => store,
+            none => none.insert(ObjectStore::<H>::open(
+                &repo.layout.objects_dir,
+                &StoreOptions { alternates: repo.layout.alternates.clone(), ..Default::default() },
+            )?),
+        };
+        store.read(id, out).map(|_| ())
+    };
+    fori_work::Cleaner::with_blobs(repo, index, Box::new(read))
+}
+
 use fori_core::{Error, HashKind, Reason, Result};
 use fori_odb::{ObjectStore, StoreOptions};
 use fori_repo::Repository;

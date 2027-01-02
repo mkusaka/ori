@@ -25,7 +25,7 @@ fn sparse_apply<H: HashKind>(
     {
         return Err(Error::unsupported("sparse stash with staged or ignored outside paths"));
     }
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &local.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &local.index)?;
     let mut data = Vec::new();
     let mut dirty = Vec::new();
     let rules = crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::invalid("missing sparse rules"))?;

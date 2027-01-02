@@ -54,7 +54,7 @@ fn manifest_mode<H: HashKind>(ctx: &Context<'_>, index: &fori_index::Image<H>, o
         break;
     }
     if !unmerged {
-        let mut cleaner = fori_work::Cleaner::new(&ctx.repo, index)?;
+        let mut cleaner = crate::cleaner(&ctx.repo, index)?;
         let regular = if observing {
             cleaner.read_raw_observed(b".gitmodules", &mut data)?.is_some_and(|stat| stat.mode & 0o170000 == 0o100000)
         } else {

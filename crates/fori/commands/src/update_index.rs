@@ -344,7 +344,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>, ordered: &[Edit
     // Cache-only operations also work in a bare repository, including
     // staging object names not present in this repository.
     if ctx.repo.layout.worktree.is_some() && !base.index.racy().is_empty() {
-        let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+        let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
         if matches!(opts.op, Operation::Refresh(_)) {
             crate::working::preflight_observed(&base, &mut cleaner)?;
         } else {

@@ -115,7 +115,7 @@ pub(in crate::sequence::rebase) fn skip_partial<H: HashKind>(
         Ok(())
     })?;
     let [(path, Some(ours), Some(marker))] = changes.as_slice() else { return Ok(()) };
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &snapshot.index)?;
     let mut slots = snapshot.index.slots();
     let mut updates = Updates::for_image(&snapshot);
     updates.discard_undo = true;

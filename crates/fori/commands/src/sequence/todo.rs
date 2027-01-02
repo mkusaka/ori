@@ -255,7 +255,7 @@ pub(super) fn execute<H: HashKind>(
         // the commit read by the staged-path check when the todo needs it too.
         let first = todo.steps.first().is_some_and(|(id, _)| *id == tip).then_some(&mut todo.first_body);
         super::plan::start_with_body(ctx, machine, tip, &image.index, first)?
-    } else if machine.opts.forward && todo.persist {
+    } else {
         crate::merge::preflight::index(ctx, &image.index)?;
         if image.index.slots().next().is_some() {
             super::plan::Start::Staged
@@ -263,8 +263,6 @@ pub(super) fn execute<H: HashKind>(
             let tree = fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?;
             super::plan::Start::Ready(tree, Default::default())
         }
-    } else {
-        return Err(Error::unsupported("replay onto unborn branch"));
     };
     let tip = head.id.unwrap_or_else(Id::null);
     let super::plan::Start::Ready(tree, pending) = start else {
@@ -289,8 +287,9 @@ pub(super) fn execute<H: HashKind>(
     let mut inputs = None;
     let mut machine = replay;
     let mut batch = Batch::prepare(ctx, &machine, tree, pending, todo, &mut inputs)?;
-    if tip.is_null() && batch.plans.first().and_then(|step| step.forward_parent) != Some(tip) {
-        return Err(Error::unsupported("non-root pick onto unborn branch"));
+    // A stopped pick could not be continued while there is no commit yet.
+    if tip.is_null() && batch.plans.iter().any(|step| !step.plan.merged.plan.clean()) {
+        return Err(Error::unsupported("conflicting pick onto unborn branch"));
     }
     // The first index refresh and todo setup can already run hooks.
     if let Some(first) = batch.plans.first() {

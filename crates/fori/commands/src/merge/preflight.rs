@@ -17,7 +17,7 @@ pub(super) fn sparse_conflicts<H: HashKind>(
     old: Id<H>,
     merged: &fori_diff::merge::Merged<H>,
 ) -> Result<Vec<Vec<u8>>> {
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, image)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, image)?;
     let mut bytes = Vec::new();
     let mut dirty = Vec::new();
     let source = Proposed { trees: &stage::Store(objects).materialize(ctx)?, plan: Some(&merged.plan) };
@@ -124,7 +124,7 @@ pub(crate) fn index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>
         {
             return Err(Error::unsupported("sparse replay with monitor or non-cone rules"));
         }
-        return sparse_paths(image, &rules, &mut fori_work::Cleaner::new(&ctx.repo, image)?);
+        return sparse_paths(image, &rules, &mut crate::cleaner(&ctx.repo, image)?);
     }
     checked_index(ctx, image, false)
 }
@@ -155,7 +155,7 @@ pub(crate) fn sparse_rebase<H: HashKind>(
     let base = crate::revision::tree(objects, parent, &mut Vec::new())?;
     let onto = crate::revision::tree(objects, next, &mut Vec::new())?;
     let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &snapshot.index)?;
     fori_diff::tree_to_tree(&stage::Store(objects), Some(base), Some(local.tree), |change| {
         if !replacement(&change) || !rules.includes(change.path) || cleaner.would_convert_observed(change.path)? {
             return Err(Error::unsupported("structural, filtered or excluded local rebase edit"));
@@ -194,7 +194,7 @@ pub(crate) fn sparse_pull<H: HashKind>(
     {
         return Err(Error::unsupported("pull changes a sparse boundary"));
     }
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
+    let mut cleaner = crate::cleaner(&ctx.repo, &snapshot.index)?;
     let policy = effects::index::policy(ctx)?;
     let mut bytes = Vec::new();
     fori_diff::tree_to_tree(&source, Some(old), Some(new), |change| {

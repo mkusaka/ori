@@ -856,7 +856,7 @@ fn prepare<H: HashKind>(
         dynamic |= (mode == fold::Mode::Reword && links.is_empty()) || mode.edits_fold();
         picks.push(Pick { source, mode, plan: step, commit });
     }
-    fold::combine(machine.objects, &mut picks, crate::config::editor::comment(ctx)?)?;
+    fold::combine(machine.objects, &mut picks, crate::config::editor::comment(ctx)?, &fold::signature(machine, ctx)?)?;
     // A trailing reset has no following pick to select the final checkout.
     if let Some(link) = end
         && picks.len() == ids.len()
@@ -2754,7 +2754,15 @@ impl<H: HashKind> Chain<H> {
                         {
                             messages.stop(ctx, &folding, !next_folds)?;
                         } else if matches!(pick.mode, fold::Mode::Fixup | fold::Mode::Squash) {
-                            fold::stop(ctx, objects, head, pick.source, pick.mode, &folding, !next_folds)?;
+                            fold::stop(
+                                ctx,
+                                objects,
+                                head,
+                                (pick.source, pick.mode),
+                                &folding,
+                                !next_folds,
+                                &fold::signature(machine, ctx)?,
+                            )?;
                         }
                         if pick.mode == fold::Mode::Merge {
                             // Git leaves the planned second parent and mode, but no message, on retry.
@@ -2869,7 +2877,15 @@ impl<H: HashKind> Chain<H> {
                             }
                             pause.save(ctx, pick.source, &pick.plan.text)?;
                         } else {
-                            let text = fold::stop(ctx, objects, head, pick.source, pick.mode, &folding, !next_folds)?;
+                            let text = fold::stop(
+                                ctx,
+                                objects,
+                                head,
+                                (pick.source, pick.mode),
+                                &folding,
+                                !next_folds,
+                                &fold::signature(machine, ctx)?,
+                            )?;
                             state::state(ctx, "MERGE_MSG", &text)?;
                             state::state(ctx, "rebase-merge/amend", format!("{head}\n").as_bytes())?;
                             pause.save(ctx, pick.source, &text)?;
@@ -3074,7 +3090,15 @@ impl<H: HashKind> Chain<H> {
                     state::state(ctx, "rebase-merge/amend", format!("{head}\n").as_bytes())?;
                     Some(match messages {
                         Some(messages) => messages.stop(ctx, &folding, !next_folds)?,
-                        None => fold::stop(ctx, objects, head, pick.source, pick.mode, &folding, !next_folds)?,
+                        None => fold::stop(
+                            ctx,
+                            objects,
+                            head,
+                            (pick.source, pick.mode),
+                            &folding,
+                            !next_folds,
+                            &fold::signature(machine, ctx)?,
+                        )?,
                     })
                 } else {
                     None
@@ -3126,7 +3150,15 @@ impl<H: HashKind> Chain<H> {
                     } else {
                         fold::Mode::EditFixup
                     };
-                    let text = fold::stop(ctx, objects, head, pick.source, mode, &folding, !next_folds)?;
+                    let text = fold::stop(
+                        ctx,
+                        objects,
+                        head,
+                        (pick.source, mode),
+                        &folding,
+                        !next_folds,
+                        &fold::signature(machine, ctx)?,
+                    )?;
                     state::state(ctx, "MERGE_MSG", &text)?;
                     state::state(ctx, "rebase-merge/amend", format!("{head}\n").as_bytes())?;
                     pause.save(ctx, pick.source, &text)?;

@@ -153,7 +153,10 @@ fn settings<'a>(config: &'a Config, cwd: Option<&'a Path>, read_only: bool) -> R
         }
         let Some(key) = key.strip_prefix(b"trailer.") else { continue };
         // A signoff inspects existing fields only. Never configure a command or edit policy for it.
-        if read_only && key != b"separators" && !key.ends_with(b".key") {
+        if read_only
+            && key != b"separators"
+            && ![&b".key"[..], b".where", b".ifexists", b".ifmissing"].iter().any(|s| key.ends_with(s))
+        {
             continue;
         }
         let value = value.ok_or_else(|| Error::invalid("missing trailer setting"))?;
@@ -494,7 +497,10 @@ fn parse<'a>(
         }
         count += 1;
         if let Some(field) = o.field(text, false) {
-            recognized |= text.starts_with(b"Signed-off-by: ") || o.aliases.iter().any(|(_, name)| *name == field.key);
+            // Git knows a trailer that has any setting, not only a key.
+            recognized |= text.starts_with(b"Signed-off-by: ")
+                || o.aliases.iter().any(|(_, name)| *name == field.key)
+                || o.rules.iter().any(|(alias, ..)| alias.eq_ignore_ascii_case(field.key));
             trailers += 1;
             visit(field, text);
         } else {

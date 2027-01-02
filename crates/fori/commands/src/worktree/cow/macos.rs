@@ -283,7 +283,7 @@ fn inspect<H: HashKind>(
         match row.file_type() {
             FileType::Directory => {
                 prefix.push(b'/');
-                let start = entries.partition_point(|entry| entry.path < prefix);
+                let start = entries.partition_point(|entry| entry.path < prefix.as_slice());
                 let children = entries.get(start..)?;
                 let end = children.partition_point(|entry| entry.path.starts_with(prefix));
                 if end == 0 {

@@ -99,7 +99,7 @@ pub(super) fn explicit<H: HashKind>(
     if prepared.has_filters() {
         return Err(Error::unsupported("skipped directory move with filters"));
     }
-    working::preflight_racy(&base, &mut fori_work::Cleaner::new(&ctx.repo, index)?)?;
+    working::preflight_racy(&base, &mut crate::cleaner(&ctx.repo, index)?)?;
     let apply = || {
         if tree.blocker(source)?.is_some()
             || tree.blocker(target)?.is_some()

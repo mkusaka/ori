@@ -340,7 +340,7 @@ fn apply<H: HashKind>(
     updates.replace_all = replace;
     if !opts.dry_run {
         if !updates.replace_stats && !base.index.racy().is_empty() && ctx.repo.layout.worktree.is_some() {
-            let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+            let mut cleaner = crate::cleaner(&ctx.repo, &base.index)?;
             crate::effects::index::preflight_racy(base, &mut cleaner)?;
         }
         let payload = if let Some(payload) = payload {
@@ -452,7 +452,7 @@ fn prefix_update<H: HashKind>(
                 updates.push(name, Action::Stage(0, item.id, item.mode, Default::default(), flags));
             }
             if !snapshot.index.racy().is_empty() && ctx.repo.layout.worktree.is_some() {
-                let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
+                let mut cleaner = crate::cleaner(&ctx.repo, &snapshot.index)?;
                 crate::effects::index::preflight_racy(&snapshot, &mut cleaner)?;
             }
             let projected = updates.project(ctx, &snapshot)?;
@@ -512,7 +512,7 @@ fn prefix_update<H: HashKind>(
         checkout_index::Rules::Prefix(&mut attrs),
     )?;
     if !snapshot.index.racy().is_empty() {
-        let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
+        let mut cleaner = crate::cleaner(&ctx.repo, &snapshot.index)?;
         crate::effects::index::preflight_racy(&snapshot, &mut cleaner)?;
     }
     let cache = crate::switch::checkout_cache(&Store(objects), &snapshot.index, &plan, None)?;
@@ -859,7 +859,7 @@ fn multi<H: HashKind>(
         if opts.recurse {
             return Err(Error::unsupported("recursive read-tree verification"));
         }
-        Some((fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?, crate::effects::index::policy(ctx)?))
+        Some((crate::cleaner(&ctx.repo, &snapshot.index)?, crate::effects::index::policy(ctx)?))
     } else {
         None
     };
@@ -1178,6 +1178,7 @@ fn multi<H: HashKind>(
         let check_index = checkout_index::index_guard(&snapshot);
         let patterns = sparse.as_ref().map(|(_, data)| data.as_slice());
         let clean = !updates.discard_tree;
+        drop(verifier);
         let mut snapshot = snapshot;
         let lock = LockedIndex::reserve(ctx, &snapshot)?;
         if clean {
@@ -1219,6 +1220,7 @@ fn multi<H: HashKind>(
             .inspect_err(|_| cleanup(ctx, &work, &written));
         crate::restore::finish_inputs(&mut work, true, result)?;
     } else if !opts.dry_run {
+        drop(verifier);
         let mut checked = LockedIndex::after_preflight(ctx, snapshot)?.check(ctx, updates)?;
         if exact {
             checked.prime(ctx, &right.cache)?;
