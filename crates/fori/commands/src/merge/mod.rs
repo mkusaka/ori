@@ -433,12 +433,21 @@ pub(super) fn replay_with_children<'a, H: HashKind>(
 }
 
 pub(super) fn install<H: HashKind>(objects: &ObjectStore<H>, plan: &merge::Plan<H>) -> Result<()> {
-    for (kind, items) in [(ObjectKind::Blob, &plan.blobs), (ObjectKind::Tree, &plan.trees)] {
-        for (id, bytes) in items {
-            if objects.write(kind, bytes)? != *id {
-                return Err(Error::corrupt("merge object id mismatch"));
+    let kinds = [(ObjectKind::Blob, &plan.blobs), (ObjectKind::Tree, &plan.trees)];
+    // A few objects are cheaper without a private directory.
+    if plan.blobs.len() + plan.trees.len() < 16 {
+        for (kind, items) in kinds {
+            for (id, bytes) in items {
+                if objects.write(kind, bytes)? != *id {
+                    return Err(Error::corrupt("merge object id mismatch"));
+                }
             }
         }
+        return Ok(());
     }
-    Ok(())
+    let mut pending = objects.transaction();
+    for (kind, items) in kinds {
+        pending.write_checked(kind, items.iter().map(|(id, bytes)| (*id, bytes.as_slice())))?;
+    }
+    pending.commit()
 }

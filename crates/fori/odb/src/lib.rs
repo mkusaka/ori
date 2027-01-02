@@ -39,7 +39,7 @@ pub use receive::{
     Received, ReceivedPack, Verified, VerifiedIds, discard_pack_draft,
 };
 mod write;
-pub use write::Transaction;
+pub use write::{Transaction, TreeDrafts};
 
 use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
 use std::fs;

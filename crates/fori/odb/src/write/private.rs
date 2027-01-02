@@ -53,7 +53,6 @@ impl From<Stat> for Identity {
 
 pub(super) enum Access {
     Publish,
-    Retry,
     Cleanup,
 }
 
@@ -87,10 +86,7 @@ impl Staged {
             return Err(io::Error::other("temporary object was replaced"));
         }
         // Publication changes ctime. Freshening the published link changes mtime too.
-        if matches!(access, Access::Retry)
-            || current.modified != self.original.modified
-            || !linked && current.changed != self.original.changed
-        {
+        if current.modified != self.original.modified || !linked && current.changed != self.original.changed {
             let file = super::loose_file(&self.dir.file, self.name()?)?;
             crate::loose::decode(io::BufReader::new(file), &self.path, id, Some(&mut io::sink()))
                 .map_err(io::Error::other)?;

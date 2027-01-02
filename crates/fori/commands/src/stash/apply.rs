@@ -220,7 +220,7 @@ pub(super) fn run<H: HashKind>(
             }
             local = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         }
-        let ours = if sparse { base } else { fori_diff::trees_from_index(&Store(&objects), &local.index)? };
+        let ours = if sparse { base } else { crate::stage::index_tree(&objects, &local.index)? };
         let reset = if index && !staged_only && staged != base && staged != ours {
             options.labels = [b"Stash base", b"Current index", b"Stashed index changes"];
             let (result, _) = merge::integrate(ctx, &objects, merge::Input::Trees([base, ours, staged]), &options)?;

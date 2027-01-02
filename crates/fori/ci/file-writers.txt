@@ -123,9 +123,9 @@ odb/src/receive/publish.rs .persist*2 .persist_new .release_private*4 .unlock Fi
 odb/src/receive/stages.rs .release_private TempFile::new*2 fs::create_dir
 odb/src/receive/thin.rs .write_all_at*3
 odb/src/table/tests.rs TempFile::new*9 fs::rename*2 fs::write*16
-odb/src/write.rs .set_modified .set_permissions DirBuilder::new TempFile::new*3 fs::create_dir fs::remove_dir import:utimensat linkat utimensat
+odb/src/write.rs .set_modified .set_permissions DirBuilder::new TempFile::new*3 fs::create_dir*2 fs::remove_dir import:utimensat linkat utimensat
 odb/src/write/private.rs import:unlinkat unlinkat
-odb/src/write/tests.rs .set_modified*3 TempFile::new*7 fs::create_dir*9 fs::remove_dir*12 fs::remove_dir_all*6 fs::remove_file*10 fs::rename*3 fs::set_permissions fs::symlink fs::write*4
+odb/src/write/tests.rs .set_modified*3 TempFile::new*7 fs::create_dir*9 fs::remove_dir*13 fs::remove_dir_all*6 fs::remove_file*10 fs::rename*3 fs::set_permissions fs::symlink fs::write*4
 refs/src/files/batch.rs fs::create_dir fs::create_dir_all fs::remove_dir_all fs::remove_file fs::write*2
 refs/src/log.rs .commit_or_rollback Lock::take*3 fs::remove_file
 refs/src/pack.rs .persist TempFile::create file.write_all*5 fs::remove_file

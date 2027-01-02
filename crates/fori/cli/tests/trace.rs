@@ -114,6 +114,45 @@ fn quiet_pack_counts_the_objects_in_the_output() -> io::Result<()> {
 }
 
 #[test]
+fn commit_lists_loose_fanout_only_when_it_can_amortize_the_scan() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("fori-trace-fanout-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let run = |args: &[&str]| -> io::Result<_> {
+        let out = client()
+            .current_dir(&dir)
+            .env("GIT_TRACE2_EVENT", "1")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "maintenance.auto=false"])
+            .args(args)
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+        Ok(out.stderr)
+    };
+    run(&["init", "-q", "--template="])?;
+    for i in 0..40 {
+        fs::write(dir.join(format!("file-{i:02}")), i.to_string())?;
+        let child = dir.join(format!("dir-{i:02}"));
+        fs::create_dir(&child)?;
+        fs::write(child.join("file"), format!("child {i}"))?;
+    }
+    let listed = |trace: &[u8]| String::from_utf8_lossy(trace).contains(r#""name":"fanout-inventory""#);
+    run(&["add", "-A"])?;
+    let loose = run(&["commit", "-qm", "loose"])?;
+    run(&["repack", "-ad"])?;
+    fs::write(dir.join("file-00"), b"updated\n")?;
+    run(&["add", "file-00"])?;
+    let mostly_packed = run(&["commit", "-qm", "mixed"])?;
+    fs::remove_dir_all(dir)?;
+    assert!(listed(&loose));
+    assert!(!listed(&mostly_packed));
+    let parallel = cfg!(not(target_os = "linux")) && std::thread::available_parallelism()?.get() > 1;
+    let trace = String::from_utf8_lossy(&loose);
+    for name in ["parallel-stage", "parallel-publish"] {
+        assert_eq!(trace.contains(&format!(r#""name":"{name}""#)), parallel, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn event_directory_reports_overflow_once() -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("fori-trace-limit-{}", std::process::id()));
     fs::create_dir(&dir)?;

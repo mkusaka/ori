@@ -591,7 +591,6 @@ fn record<H: HashKind>(
     } else {
         Some(revision::minimum(&ctx.repo.config, &objects)?)
     };
-    refs::log_policy(ctx)?;
     let mut old = Vec::new();
     let current = if let Some(id) = head.id {
         if objects.read(&id, &mut old)? != ObjectKind::Commit {
@@ -963,10 +962,13 @@ fn record<H: HashKind>(
     }
     let mut transaction = objects.transaction();
     let id = transaction.write(ObjectKind::Commit, &body)?;
+    let reused = !transaction.staged(&id);
     transaction.commit()?;
-    let mut stored = Vec::new();
-    if objects.read(&id, &mut stored)? != ObjectKind::Commit || stored != body {
-        return Err(Error::corrupt("stored commit"));
+    if reused {
+        let mut stored = Vec::new();
+        if objects.read(&id, &mut stored)? != ObjectKind::Commit || stored != body {
+            return Err(Error::corrupt("stored commit"));
+        }
     }
     let title = message.split(|c| *c == b'\n').next().unwrap_or_default();
     let action = std::env::var_os("GIT_REFLOG_ACTION").unwrap_or_else(|| {

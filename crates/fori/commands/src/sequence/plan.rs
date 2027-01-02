@@ -117,14 +117,26 @@ pub(super) struct Prepared<H: HashKind> {
 }
 impl<H: HashKind> Prepared<H> {
     pub(super) fn install(&self, store: &ObjectStore<H>, pending: &Plan<H>) -> Result<()> {
-        for &(kind, id) in &self.objects {
-            let map = if kind == ObjectKind::Tree { &pending.trees } else { &pending.blobs };
-            let bytes = map.get(&id).ok_or_else(|| Error::corrupt("missing replay object"))?;
-            if store.write(kind, bytes)? != id {
-                return Err(Error::corrupt("invalid replay object"));
+        // A few objects are cheaper without a private directory.
+        if self.objects.len() < 16 {
+            for &(kind, id) in &self.objects {
+                let map = if kind == ObjectKind::Tree { &pending.trees } else { &pending.blobs };
+                let bytes = map.get(&id).ok_or_else(|| Error::corrupt("missing replay object"))?;
+                if store.write(kind, bytes)? != id {
+                    return Err(Error::corrupt("invalid replay object"));
+                }
             }
+            return Ok(());
         }
-        Ok(())
+        let mut batch = store.transaction();
+        for (kind, map) in [(ObjectKind::Blob, &pending.blobs), (ObjectKind::Tree, &pending.trees)] {
+            let items = self.objects.iter().filter(|(k, _)| *k == kind).map(|(_, id)| {
+                let bytes = map.get(id).ok_or_else(|| Error::corrupt("missing replay object"))?;
+                Ok((*id, bytes.as_slice()))
+            });
+            batch.write_checked(kind, items.collect::<Result<Vec<_>>>()?)?;
+        }
+        batch.commit()
     }
 }
 

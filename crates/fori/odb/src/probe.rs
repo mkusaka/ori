@@ -32,6 +32,7 @@ impl<H: HashKind> ObjectStore<H> {
     }
 
     pub(super) fn fanout(&self) -> Result<[bool; 256]> {
+        fori_core::trace::count("odb", "fanout-inventory");
         let mut dirs = [false; 256];
         for root in self.dirs() {
             let entries = fs::read_dir(root).map_err(|e| Error::io("list", root, e))?;
@@ -63,16 +64,22 @@ impl<H: HashKind> ObjectStore<H> {
             }
         }
         let mut loose = None;
+        let mut unpacked = 0;
         let mut path = std::path::PathBuf::new();
-        'id: for id in ids {
+        'id: for (n, id) in ids.iter().enumerate() {
             for index in catalog.iter() {
                 if index.find(id)?.is_some() && !super::temporary_pack(&index.path) {
                     present.push(true);
                     continue 'id;
                 }
             }
-            if ids.len() >= 32 && loose.is_none() {
-                loose = Some(self.fanout()?);
+            // A rebuilt tree often has only one new loose blob among many
+            // packed entries. Don't list the object root for that one lookup.
+            if ids.len() - n >= 24 && loose.is_none() {
+                unpacked += 1;
+                if unpacked == 8 {
+                    loose = Some(self.fanout()?);
+                }
             }
             present.push(
                 loose.as_ref().is_none_or(|dirs| dirs[usize::from(bucket(id))]) && self.loose_exists(id, &mut path)?,

@@ -178,13 +178,11 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut batch = store.transaction();
     let id = batch.write(ObjectKind::Blob, b"pending")?;
     let source = batch.pending.get(&id).ok_or("not staged")?;
-    let dest = store.destination(&id, None)?;
+    let dest = store.destination(&id)?;
     let dir = dest.parent().ok_or("missing fanout")?;
     let inode = dir.symlink_metadata()?.ino();
-    assert_eq!(store.destination(&id, None)?, dest);
-    // A concurrent mkdir after the inventory cannot invalidate publication.
-    assert_eq!(store.destination(&id, Some(&[false; 256]))?, dest);
-    assert_eq!(dir.symlink_metadata()?.ino(), inode);
+    // Publication must use the directory a concurrent writer already made.
+    assert_eq!(store.open_bucket(dir)?.metadata()?.ino(), inode);
     let mut cached = None;
     store.publish_in(&id, source, &dest, true, Some(&mut cached))?;
     fs::remove_file(&dest)?;
@@ -218,7 +216,7 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     fs::remove_dir(dir)?;
     // Resume a direct writer stopped after mkdir, before opening its temporary file.
     let bytes = b"pending";
-    store.destination(&id, None)?;
+    store.destination(&id)?;
     fs::remove_dir(dir)?;
     store.encode(ObjectKind::Blob, bytes, id, &dest, None, None)?;
     data.clear();
@@ -230,7 +228,8 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     fs::remove_file(&staged)?;
     fs::write(&staged, b"damaged")?;
     assert!(store.publish_pending(&id, source, &dest, true).is_err());
-    assert!(!dir.exists());
+    assert!(!dest.exists());
+    fs::remove_dir(dir)?;
     drop(batch);
     assert_eq!(fs::read(&staged)?, b"damaged");
     fs::remove_file(&staged)?;

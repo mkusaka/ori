@@ -2,7 +2,7 @@
 use super::{index::Held, refs, sequence};
 use crate::{Context, bounded::Budget, prune_packed::Stamp};
 use fori_core::{Error, HashKind, Id, Result};
-use fori_refs::{Edit, RefName, RefStore, Resolved, Target};
+use fori_refs::{Edit, LogPolicy, RefName, RefStore, Resolved, Target};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
@@ -68,6 +68,7 @@ pub(crate) struct CommitState<'a, H: HashKind> {
     journal: Vec<Marker>,
     replay: Option<Replay<H>>,
     auto: Option<Id<H>>,
+    logs: LogPolicy,
 }
 
 impl<'a, H: HashKind> CommitState<'a, H> {
@@ -97,7 +98,7 @@ impl<'a, H: HashKind> CommitState<'a, H> {
         } else {
             Vec::new()
         };
-        Ok(Self { head, markers, journal, replay, auto: direct(store, b"AUTO_MERGE")? })
+        Ok(Self { head, markers, journal, replay, auto: direct(store, b"AUTO_MERGE")?, logs: refs::log_policy(ctx)? })
     }
 
     fn before_move(&self, store: &dyn RefStore<H>) -> Result<()> {
@@ -209,7 +210,7 @@ pub(crate) fn commit<H: HashKind>(
     };
     check_index()?;
     let edits = [edit];
-    let proposal = refs::Move::checked_in(ctx, &edits, committer, refs::log_policy(ctx)?, Some(objects))?;
+    let proposal = refs::Move::checked_in(ctx, &edits, committer, state.logs, Some(objects))?;
     proposal.apply(
         store,
         || {

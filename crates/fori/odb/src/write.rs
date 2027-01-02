@@ -117,6 +117,30 @@ enum PackUse<H: HashKind> {
     Fresh(Vec<Id<H>>),
 }
 
+#[derive(Clone, Copy)]
+enum BatchId<H: HashKind> {
+    Compare(Option<Id<H>>),
+    Checked(Id<H>),
+    Known(Id<H>),
+}
+
+/// Tree bytes named while building the candidate, before starting any writes.
+#[derive(Default)]
+pub struct TreeDrafts<H: HashKind>(std::collections::BTreeMap<Id<H>, Vec<u8>>);
+
+impl<H: HashKind> TreeDrafts<H> {
+    pub fn push(&mut self, data: &[u8]) -> Result<Id<H>> {
+        let id = hash_object(ObjectKind::Tree, data)?;
+        self.0.entry(id).or_insert_with(|| data.to_vec());
+        Ok(id)
+    }
+}
+
+fn object_workers(work: usize) -> usize {
+    // Concurrent metadata writers lose on the measured Linux filesystem.
+    if cfg!(target_os = "linux") { 1 } else { fori_core::threads(work.min(4)) }
+}
+
 /// Writes in a private namespace until all clean filters have succeeded.
 pub struct Transaction<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
@@ -232,60 +256,99 @@ impl<H: HashKind> Transaction<'_, H> {
     pub fn write(&mut self, kind: ObjectKind, data: &[u8]) -> Result<Id<H>> {
         self.write_unless(kind, data, None)
     }
+
+    /// A staged object will be linked from our checked draft, or its existing
+    /// destination will be decoded and checked on a link collision.
+    pub fn staged(&self, id: &Id<H>) -> bool {
+        self.pending.contains_key(id)
+    }
     /// Compare with an index entry without freshening or staging an unchanged blob.
     pub fn write_blob_if_changed(&mut self, data: &[u8], old: Option<Id<H>>) -> Result<Id<H>> {
         self.write_unless(ObjectKind::Blob, data, old)
     }
     fn write_unless(&mut self, kind: ObjectKind, data: &[u8], unchanged: Option<Id<H>>) -> Result<Id<H>> {
         let id = hash_object(kind, data)?;
-        if Some(id) == unchanged || self.pending.contains_key(&id) || self.existing(&id, 1)? {
-            return Ok(id);
+        if Some(id) != unchanged {
+            self.stage_known(id, kind, data, 1)?;
         }
-        let temp = self.compressed(kind, data)?;
-        self.store.finish_pending(&temp)?;
-        self.stage(id, temp)?;
         Ok(id)
+    }
+    fn stage_known(&mut self, id: Id<H>, kind: ObjectKind, data: &[u8], batch: usize) -> Result<()> {
+        if !self.pending.contains_key(&id) && !self.existing(&id, batch)? {
+            let temp = self.compressed(kind, data)?;
+            self.store.finish_pending(&temp)?;
+            self.stage(id, temp)?;
+        }
+        Ok(())
     }
     /// Input order is significant. An unchanged index blob needs only the comparison hash.
     pub fn write_blobs(&mut self, blobs: &[(&[u8], Option<Id<H>>)]) -> Result<Vec<Id<H>>> {
         let bytes = blobs.iter().fold(0usize, |n, (data, _)| n.saturating_add(data.len()));
-        if bytes > 256 << 10 {
-            return self.write_parallel(blobs, bytes);
-        }
-        // Hashing this little costs less than starting workers. Leave them the blobs to store.
-        let mut ids = Vec::with_capacity(blobs.len());
-        let mut missing = Vec::new();
-        for &(data, old) in blobs {
-            let id = hash_object(ObjectKind::Blob, data)?;
-            if Some(id) != old && !self.pending.contains_key(&id) && !self.existing(&id, blobs.len())? {
-                missing.push((data, None));
-            }
-            ids.push(id);
-        }
-        self.write_parallel(&missing, bytes)?;
-        Ok(ids)
+        let inputs = blobs.iter().map(|&(data, old)| (data, BatchId::Compare(old))).collect::<Vec<_>>();
+        let work = (inputs.len() / 32).max(bytes / (512 << 10));
+        self.write_parallel(ObjectKind::Blob, &inputs, object_workers(work.min(inputs.len())))
     }
-    fn write_parallel(&mut self, blobs: &[(&[u8], Option<Id<H>>)], bytes: usize) -> Result<Vec<Id<H>>> {
-        let work = (blobs.len() / 32).max(bytes / (512 << 10));
-        let workers = fori_core::threads(work.min(4).min(blobs.len()));
+
+    /// The builder needs each tree ID before it builds the parent. Compute all
+    /// names first, then stage the compressed bodies with the blob writer.
+    pub fn write_trees(&mut self, trees: &TreeDrafts<H>) -> Result<()> {
+        let inputs = trees.0.iter().map(|(id, data)| (data.as_slice(), BatchId::Known(*id))).collect::<Vec<_>>();
+        let workers = object_workers(inputs.len().div_ceil(16));
+        self.write_parallel(ObjectKind::Tree, &inputs, workers).map(|_| ())
+    }
+
+    /// Stage precomputed merge or replay objects, checking their supplied IDs.
+    pub fn write_checked<'b>(
+        &mut self,
+        kind: ObjectKind,
+        items: impl IntoIterator<Item = (Id<H>, &'b [u8])>,
+    ) -> Result<()> {
+        let inputs = items.into_iter().map(|(id, data)| (data, BatchId::Checked(id))).collect::<Vec<_>>();
+        let workers = object_workers(inputs.len().div_ceil(16));
+        self.write_parallel(kind, &inputs, workers).map(|_| ())
+    }
+
+    fn write_parallel(
+        &mut self,
+        kind: ObjectKind,
+        inputs: &[(&[u8], BatchId<H>)],
+        workers: usize,
+    ) -> Result<Vec<Id<H>>> {
+        let resolve = |data: &[u8], name| -> Result<_> {
+            match name {
+                BatchId::Compare(old) => Ok((hash_object(kind, data)?, old)),
+                BatchId::Checked(id) if hash_object(kind, data)? != id => Err(Error::corrupt("object ID mismatch")),
+                BatchId::Checked(id) | BatchId::Known(id) => Ok((id, None)),
+            }
+        };
         if workers == 1 {
-            return blobs.iter().map(|&(data, old)| self.write_blob_if_changed(data, old)).collect();
+            return inputs
+                .iter()
+                .map(|&(data, name)| {
+                    let (id, old) = resolve(data, name)?;
+                    if Some(id) != old {
+                        self.stage_known(id, kind, data, inputs.len())?;
+                    }
+                    Ok(id)
+                })
+                .collect();
         }
+        fori_core::trace::count("odb", "parallel-stage");
         let store = self.store;
         let state = std::sync::Mutex::new((self, std::collections::BTreeSet::new()));
-        let lock = || state.lock().map_err(|_| Error::invalid("blob worker failed"));
-        let mut ids = vec![Id::null(); blobs.len()];
-        let size = blobs.len().div_ceil(workers);
+        let lock = || state.lock().map_err(|_| Error::invalid("object worker failed"));
+        let mut ids = vec![Id::null(); inputs.len()];
+        let size = inputs.len().div_ceil(workers);
         std::thread::scope(|scope| -> Result<()> {
             let mut tasks = Vec::new();
-            for (input, output) in blobs.chunks(size).zip(ids.chunks_mut(size)) {
+            for (input, output) in inputs.chunks(size).zip(ids.chunks_mut(size)) {
                 let lock = &lock;
                 let task = std::thread::Builder::new()
                     .spawn_scoped(scope, move || -> Result<()> {
                         let mut compressor = None;
                         let mut directory = None;
-                        for (&(data, old), slot) in input.iter().zip(output) {
-                            let id = hash_object(ObjectKind::Blob, data)?;
+                        for (&(data, name), slot) in input.iter().zip(output) {
+                            let (id, old) = resolve(data, name)?;
                             *slot = id;
                             if Some(id) == old {
                                 continue;
@@ -294,26 +357,28 @@ impl<H: HashKind> Transaction<'_, H> {
                                 let mut state = lock()?;
                                 if !state.1.insert(id)
                                     || state.0.pending.contains_key(&id)
-                                    || state.0.existing(&id, blobs.len())?
+                                    || state.0.existing(&id, inputs.len())?
                                 {
                                     continue;
                                 }
                                 if directory.is_none() {
-                                    directory = Some(state.0.private_dir()?.to_owned());
+                                    state.0.private_dir()?;
+                                    directory = state.0.dir.clone();
                                 }
                             }
-                            let dir = directory.as_deref().ok_or_else(|| Error::invalid("missing object directory"))?;
-                            let temp = store.compress_temp(dir, &mut compressor, ObjectKind::Blob, data)?;
+                            let dir = directory.as_ref().ok_or_else(|| Error::invalid("missing object directory"))?;
+                            let temp = store.compress_temp(&dir.path, &mut compressor, kind, data)?;
                             store.finish_pending(&temp)?;
-                            lock()?.0.stage(id, temp)?;
+                            let source = Staged::close(dir, temp)?;
+                            lock()?.0.pending.insert(id, source);
                         }
                         Ok(())
                     })
-                    .map_err(|e| Error::io("start blob worker", &store.root, e))?;
+                    .map_err(|e| Error::io("start object worker", &store.root, e))?;
                 tasks.push(task);
             }
             for task in tasks {
-                task.join().map_err(|_| Error::invalid("blob worker failed"))??;
+                task.join().map_err(|_| Error::invalid("object worker failed"))??;
             }
             Ok(())
         })?;
@@ -395,24 +460,40 @@ impl<H: HashKind> Transaction<'_, H> {
                 .map_err(|e| Error::io("flush object batch", barrier.path(), e))?;
             barrier.discard()?;
         }
-        let mut previous = None;
-        let mut fanout = None;
-        let mut pending = self.pending.iter().peekable();
-        while let Some((id, source)) = pending.next() {
-            let bucket = id.as_bytes().first().copied();
-            let dest = if previous == bucket {
-                loose_path(&self.store.root, id)
-            } else {
-                fanout = None;
-                self.store.destination(id, self.fanout.as_ref())?
-            };
-            previous = bucket;
-            let repeated = pending.peek().is_some_and(|(next, _)| next.as_bytes().first().copied() == bucket);
-            if repeated || fanout.is_some() {
-                self.store.publish_in(id, source, &dest, true, Some(&mut fanout))?;
-            } else {
-                self.store.publish_pending(id, source, &dest, true)?;
+        let pending = self.pending.iter().collect::<Vec<_>>();
+        let groups =
+            pending.chunk_by(|(a, _), (b, _)| a.as_bytes().first() == b.as_bytes().first()).collect::<Vec<_>>();
+        let store = self.store;
+        let publish = |groups: &[&[(&Id<H>, &Staged)]]| -> Result<()> {
+            for group in groups {
+                let mut fanout = None;
+                let repeated = group.len() > 1;
+                for &(id, source) in *group {
+                    let dest = loose_path(&store.root, id);
+                    store.publish_in(id, source, &dest, true, repeated.then_some(&mut fanout))?;
+                }
             }
+            Ok(())
+        };
+        let workers = object_workers(groups.len().div_ceil(16));
+        if workers == 1 {
+            publish(&groups)?;
+        } else {
+            fori_core::trace::count("odb", "parallel-publish");
+            std::thread::scope(|scope| -> Result<()> {
+                let mut tasks = Vec::new();
+                for groups in groups.chunks(groups.len().div_ceil(workers)) {
+                    tasks.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, || publish(groups))
+                            .map_err(|e| Error::io("start object publisher", &store.root, e))?,
+                    );
+                }
+                for task in tasks {
+                    task.join().map_err(|_| Error::invalid("object publisher failed"))??;
+                }
+                Ok(())
+            })?;
         }
         // A peer can prune earlier names while we link later ones. Check the
         // whole batch while its synced private files can still be relinked.
@@ -478,6 +559,7 @@ impl<H: HashKind> ObjectStore<H> {
         let dir = dest.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
         let leaf = dest.file_name().ok_or_else(|| Error::invalid("missing object name"))?;
         let publish = |cached: Option<&mut Option<(fs::File, u64, u64)>>| -> io::Result<bool> {
+            let open = || self.open_bucket(dir);
             let fresh;
             let parent = if let Some(slot) = cached {
                 // Never publish into a fanout moved away since the previous link.
@@ -488,13 +570,13 @@ impl<H: HashKind> ObjectStore<H> {
                     }
                 }
                 if slot.is_none() {
-                    let file = fanout_dir(dir)?;
+                    let file = open()?;
                     let meta = file.metadata()?;
                     *slot = Some((file, meta.dev(), meta.ino()));
                 }
                 &slot.as_ref().ok_or_else(|| io::Error::other("missing fanout"))?.0
             } else {
-                fresh = fanout_dir(dir)?;
+                fresh = open()?;
                 &fresh
             };
             fori_core::check_interrupt();
@@ -522,22 +604,32 @@ impl<H: HashKind> ObjectStore<H> {
             {
                 break;
             }
-            source.check(id, Access::Retry).map_err(|e| Error::io("verify temporary object", &source.path, e))?;
-            self.destination(id, None)?;
             result = publish(None);
         }
         result.map_err(|e| Error::io("publish object", dest, e))
     }
 
-    fn destination(&self, id: &Id<H>, fanout: Option<&[bool; 256]>) -> Result<PathBuf> {
+    fn open_bucket(&self, dir: &Path) -> io::Result<fs::File> {
+        match fanout_dir(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            result => return result,
+        }
+        let created = match fs::create_dir(dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(e),
+        };
+        let file = fanout_dir(dir)?;
+        if created && self.options.shared_repository != 0 {
+            share_file(&file, dir, self.options.shared_repository).map_err(io::Error::other)?;
+        }
+        Ok(file)
+    }
+
+    fn destination(&self, id: &Id<H>) -> Result<PathBuf> {
         let path = loose_path(&self.root, id);
         let dir = path.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
-        // Even an EEXIST mkdir takes the shared objects directory's write
-        // lock on Linux. Publication still opens the bucket with NOFOLLOW.
-        // An absent inventory entry can go straight to mkdir. A writer
-        // that created it in the meantime still gets the usual EEXIST path.
-        let may_exist = id.as_bytes().first().is_none_or(|&byte| fanout.is_none_or(|dirs| dirs[usize::from(byte)]));
-        if may_exist && dir.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
+        if dir.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
             return Ok(path);
         }
         match fs::create_dir(dir) {
@@ -557,7 +649,7 @@ impl<H: HashKind> ObjectStore<H> {
         if self.freshen(&id)? {
             return Ok(id);
         }
-        let path = self.destination(&id, None)?;
+        let path = self.destination(&id)?;
         self.encode(kind, data, id, &path, None, None)?;
         // A concurrent pack and retirement can consume the new loose name
         // before link returns. Restore it while the caller still owns the bytes.
@@ -589,7 +681,7 @@ impl<H: HashKind> ObjectStore<H> {
         if hash_object::<H>(kind, data)? != id {
             return Err(Error::corrupt("object ID mismatch"));
         }
-        let path = self.destination(&id, None)?;
+        let path = self.destination(&id)?;
         let mut published = None;
         let dir = path.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
         let leaf = path.file_name().ok_or_else(|| Error::invalid("missing object name"))?;

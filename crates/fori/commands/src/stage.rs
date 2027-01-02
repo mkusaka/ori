@@ -83,6 +83,15 @@ fn read_shared<H: HashKind>(index: &Path, id: Id<H>) -> Result<Vec<u8>> {
 pub(crate) struct IndexBase(Option<(File, Metadata)>);
 
 impl IndexBase {
+    fn observe(path: &Path, before: &Metadata) -> Result<Self> {
+        let err = |e| Error::io("verify index", path, e);
+        let file = open_index(path).map_err(err)?;
+        if !same(before, &file.metadata().map_err(err)?) || !same(before, &path.metadata().map_err(err)?) {
+            return Err(Error::invalid("index changed during preflight"));
+        }
+        Ok(Self(Some((file, before.clone()))))
+    }
+
     pub(crate) fn verify(path: &Path, before: &Metadata, original: &[u8]) -> Result<Self> {
         let err = |e| Error::io("verify index", path, e);
         let changed = || Error::invalid("index changed during preflight");
@@ -93,8 +102,8 @@ impl IndexBase {
         if !same(before, &file.metadata().map_err(err)?) {
             return Err(changed());
         }
-        // Revalidate every byte under the lock, but do not issue hundreds
-        // of small reads for a large index. Keep the scratch off the stack.
+        // Split-index callers supply bytes from a different image, not a
+        // snapshot that was already matched to this metadata.
         let mut buf = vec![0; original.len().clamp(1, 256 * 1024)];
         for chunk in original.chunks(buf.len()) {
             let out = buf.get_mut(..chunk.len()).ok_or_else(changed)?;
@@ -200,7 +209,7 @@ impl<H: HashKind> Snapshot<H> {
         let Some(before) = &self.metadata else {
             return matches!(path.try_exists(), Ok(false)).then_some(IndexBase(None));
         };
-        IndexBase::verify(path, before, self.index.original_bytes()).ok()
+        IndexBase::observe(path, before).ok()
     }
 
     pub(super) fn read(path: &Path) -> Result<Self> {
@@ -298,14 +307,14 @@ fn opened_index_survives_atomic_replacement() -> std::result::Result<(), Box<dyn
     fs::write(&peer, b"replacement")?;
     let open = open_index(&index)?;
     let before = open.metadata()?;
-    let writer = IndexBase::verify(&index, &before, b"old")?;
+    let writer = IndexBase::observe(&index, &before)?;
     fs::rename(&peer, &index)?;
     assert_eq!(read_open_index(&index, open, &before)?.as_deref(), Some(b"old".as_slice()));
     let current = open_index(&index)?;
     let stat = current.metadata()?;
     assert_eq!(read_open_index(&index, current, &stat)?.as_deref(), Some(b"replacement".as_slice()));
     assert!(writer.check(&index).is_err());
-    assert!(IndexBase::verify(&index, &before, b"old").is_err());
+    assert!(IndexBase::observe(&index, &before).is_err());
     fs::remove_dir_all(dir)?;
     Ok(())
 }
@@ -421,12 +430,11 @@ impl<H: HashKind> PublishTrees<H> for PrivateTrees<'_, H> {
     }
 }
 
-// cache-tree.c builds all missing subtrees in one object transaction. The
-// builder reads only pre-existing cached trees and leaves, never a pending
-// subtree. Publish the batch before a hook or a prefix lookup can see its ID.
+// The builder reads only existing objects. Name the new trees in memory,
+// then stage their bodies together before a hook can see the candidate.
 struct TreeBatch<'a, H: HashKind> {
     existing: Store<'a, H>,
-    pending: std::cell::RefCell<fori_odb::Transaction<'a, H>>,
+    drafts: std::cell::RefCell<fori_odb::TreeDrafts<H>>,
 }
 impl<H: HashKind> ReadTrees<H> for TreeBatch<'_, H> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
@@ -438,12 +446,18 @@ impl<H: HashKind> PublishTrees<H> for TreeBatch<'_, H> {
         self.existing.verify(ids)
     }
     fn store(&self, data: &[u8]) -> Result<Id<H>> {
-        self.pending.borrow_mut().write(ObjectKind::Tree, data)
+        self.drafts.borrow_mut().push(data)
     }
 }
 impl<'a, H: HashKind> TreeBatch<'a, H> {
     fn new(objects: &'a ObjectStore<H>) -> Self {
-        Self { existing: Store(objects), pending: std::cell::RefCell::new(objects.transaction()) }
+        Self { existing: Store(objects), drafts: Default::default() }
+    }
+
+    fn stage(self) -> Result<fori_odb::Transaction<'a, H>> {
+        let mut pending = self.existing.0.transaction();
+        pending.write_trees(&self.drafts.into_inner())?;
+        Ok(pending)
     }
 }
 pub(super) fn build_trees<H: HashKind>(
@@ -469,12 +483,12 @@ pub(crate) fn prepare_trees<'a, H: HashKind>(
 ) -> Result<PendingTrees<'a, H>> {
     let batch = TreeBatch::new(objects);
     let (root, payload) = fori_diff::trees_for_splice(&batch, plan)?;
-    Ok(PendingTrees { root, payload, objects: batch.pending.into_inner() })
+    Ok(PendingTrees { root, payload, objects: batch.stage()? })
 }
 pub(super) fn index_tree<H: HashKind>(objects: &ObjectStore<H>, index: &fori_index::Index<H>) -> Result<Id<H>> {
     let batch = TreeBatch::new(objects);
     let id = fori_diff::trees_from_index(&batch, index)?;
-    batch.pending.into_inner().commit()?;
+    batch.stage()?.commit()?;
     Ok(id)
 }
 
