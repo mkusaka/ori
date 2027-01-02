@@ -8,6 +8,7 @@ corruption; an EINTR or a real short write may be retried successfully.
 import argparse
 from collections import Counter
 import errno
+import json
 import os
 from pathlib import Path
 import shutil
@@ -18,7 +19,7 @@ import io_errors
 import overlap
 import power_loss
 
-OPS = ('add', 'commit', 'checkout', 'merge', 'rebase', 'stash push', 'stash pop', 'restore',
+OPS = ('add', 'commit', 'checkout', 'switch', 'merge', 'rebase', 'stash push', 'stash pop', 'restore',
        'fetch', 'gc', 'repack -ad', 'commit-graph', 'multi-pack-index', 'worktree add', 'pack-refs')
 CLASSES = ('write', 'close', 'fsync', 'rename', 'link', 'unlink', 'mkdir')
 FAILURES = ('ENOSPC', 'EIO', 'EDQUOT', 'EACCES', 'EINTR', 'short')
@@ -39,14 +40,32 @@ def checked(root, env, *args):
     return result.stdout
 
 
-def seed(root, env, backend, operation):
+def seed(root, env, backend, operation, plain=False):
     args = power_loss.fixture(root, env, backend, operation)
-    if operation == 'checkout':
+    if operation in ('checkout', 'switch'):
+        (root/'out').mkdir()
+        (root/'out'/'tool').write_bytes(b'old executable\n')
+        (root/'out'/'tool').chmod(0o755)
+        if not plain:
+            (root/'link').symlink_to('base')
+            (root/'.gitattributes').write_bytes(b'converted text eol=lf\n')
+            (root/'converted').write_bytes(b'old\r\n')
+        checked(root, env, 'add', '--all')
+        checked(root, env, 'commit', '-qm', 'old checkout')
         checked(root, env, 'switch', '-qc', 'other')
         (root/'base').write_bytes(b'branch contents\n')
+        if plain:
+            (root/'out'/'tool').write_bytes(b'theirs\n')
+        else:
+            (root/'converted').write_bytes(b'theirs\n')
+            checked(root, env, 'rm', '--', 'out/tool', 'link')
+            (root/'incoming').write_bytes(b'new file\n')
+            checked(root, env, 'add', '--', 'incoming')
         checked(root, env, 'commit', '-qam', 'other')
         checked(root, env, 'switch', '-q', 'main')
-        args = ['checkout', 'other']
+        if not plain:
+            (root/'converted').write_bytes(b'old\r\n')
+        args = [operation, 'other']
     elif operation == 'restore':
         (root/'base').write_bytes(b'uncommitted edit\n')
         args = ['restore', '--worktree', '--', 'base']
@@ -56,7 +75,7 @@ def seed(root, env, backend, operation):
         checked(root, env, 'repack', '-a')
         args = ['multi-pack-index', 'write', '--incremental']
     (root/'protected-edit').write_bytes(b'untouched user bytes\n')
-    if operation in ('checkout', 'restore'):
+    if operation in ('checkout', 'switch', 'restore'):
         (root/'protected-index').write_bytes(b'untouched staged bytes\n')
         checked(root, env, 'add', '--', 'protected-index')
     return args
@@ -114,6 +133,10 @@ def assess(root, env, before, after, live, result, operation):
         problems.add('lost or unexpected ref')
     if head not in (old_head, new_head) and operation != 'rebase':
         problems.add('unexpected HEAD')
+    if operation in ('checkout', 'switch') and result.returncode and index == old_index:
+        tool, link = root/'out'/'tool', root/'link'
+        if files != old_files or ('link' in old_files and not link.is_symlink()) or not tool.is_file() or not tool.stat().st_mode & 0o100:
+            problems.add('checkout did not restore old worktree')
     transitional = operation == 'rebase' and any((root/'.git'/p).exists() for p in ('rebase-merge', 'rebase-apply'))
     for path in old_index.keys() | new_index.keys():
         if index.get(path) in (old_index.get(path), new_index.get(path)):
@@ -144,6 +167,8 @@ def assess(root, env, before, after, live, result, operation):
     if operation == 'stash pop' and old_stashes - new_stashes - stashes and files.get('base') != new_files.get('base'):
         problems.add('dropped stash without restored edit')
     dot = root/'.git'
+    if operation == 'worktree add' and (dot/'worktrees'/'linked'/'locked').exists():
+        problems.add('left initializing marker')
     for p in dot.rglob('*'):
         if p.name.endswith('.lock') or p.name == 'gc.pid':
             if p.relative_to(dot).parts[0].startswith('.fori-retired-'):
@@ -174,13 +199,23 @@ def calls(trace, base, root, exe, args, env, failure=None, probe=None):
     return result, events, hit.is_dir()
 
 
-def sweep(base, tracer, exe, backend, operation, env, modes, classes, limit, offset):
+def sweep(base, tracer, exe, backend, operation, env, modes, classes, limit, offset, detail=None, recover=False, plain=False):
     base.mkdir()
     original, root = base/'seed', base/'repo'
-    args = seed(original, env, backend, operation)
+    args = seed(original, env, backend, operation, plain)
     before = inspect(original, env)
     live = live_ids(original, env, before)
-    shutil.copytree(original, root)
+
+    def copy():
+        if root.exists():
+            shutil.rmtree(root)
+        shutil.copytree(original, root, symlinks=True)
+        if operation in ('checkout', 'switch'):
+            # Copying changes the inode/ctime. Refresh the clone to exercise
+            # stat-proven removal in addition to the inode-backup tests.
+            checked(root, env, 'update-index', '--really-refresh')
+
+    copy()
     clean = run(root, [exe, '-c', 'core.fsync=all', *args], env)
     if clean.returncode:
         raise RuntimeError(('clean operation', operation, clean.returncode, clean.stderr[-500:]))
@@ -188,13 +223,14 @@ def sweep(base, tracer, exe, backend, operation, env, modes, classes, limit, off
     assert not before[-1] and not after[-1]
     sites, ordinals = [], {}
     for op in classes:
-        shutil.rmtree(root)
-        shutil.copytree(original, root)
+        copy()
         # Logging unrelated calls can change an index refresh's timing. Plan
         # ordinals with the same class filter as the failing run.
         control, events, _ = calls(tracer, base, root, exe, args, env, probe=op)
         if control.returncode or inspect(root, env) != after:
             raise RuntimeError(('traced control differs', operation, op, control.returncode, control.stderr[-200:]))
+        if plain and any('.fori-stage-' in os.fsdecode(path) for _, path in events):
+            raise RuntimeError(('plain checkout used an inode backup', operation, op))
         ordinals[op] = len(events)
         for n, (tag, path) in enumerate(events, 1):
             assert tag.partition(':')[0] == op
@@ -211,8 +247,7 @@ def sweep(base, tracer, exe, backend, operation, env, modes, classes, limit, off
         # Index refresh and automatic compaction can change which writes a
         # clean clone performs. Do not deem a missed injection a passed trial.
         for _ in range(5):
-            shutil.rmtree(root)
-            shutil.copytree(original, root)
+            copy()
             result, seen, hit = calls(tracer, base, root, exe, args, env, (op, nth, error))
             if hit:
                 break
@@ -228,6 +263,8 @@ def sweep(base, tracer, exe, backend, operation, env, modes, classes, limit, off
         problems = assess(root, env, before, after, live, result, operation)
         if not result.returncode and error not in ('EINTR', 'short'):
             problems.add('reported success')
+        retry = None
+        recovery = []
         if result.returncode:
             retry = run(root, [exe, '-c', 'core.fsync=all', *args], env)
             recovered = inspect(root, env)
@@ -239,6 +276,22 @@ def sweep(base, tracer, exe, backend, operation, env, modes, classes, limit, off
                 problems.add('retry lost earlier stash')
             if recovered[3].get('protected-edit') != before[3]['protected-edit']:
                 problems.add('retry lost protected edit')
+            if retry.returncode and recovered[:5] == after[:5]:
+                problems.add('retry found result already applied')
+            if recover and retry.returncode and operation in ('merge', 'rebase'):
+                applied = 'retry found result already applied' in problems
+                dot = root/'.git'
+                live_journal = ((dot/'MERGE_HEAD').is_file() if operation == 'merge' else
+                                any((dot/p).is_dir() for p in ('rebase-merge', 'rebase-apply')))
+                action = 'quit' if applied and live_journal else 'abort'
+                if not applied or action == 'quit':
+                    recovery.append(run(root, [exe, operation, '--'+action], env))
+                    if not recovery[0].returncode:
+                        recovery.append(run(root, [exe, '-c', 'core.fsync=all', *args], env))
+                        if not recovery[1].returncode and inspect(root, env)[:5] == after[:5]:
+                            problems.add(action+' then retry reached clean result')
+        if problems and detail:
+            detail(op, nth, error, path, problems, result, retry, recovery)
         outcomes[op, error, 'tested'] += 1
         for symptom in sorted(problems):
             key = op, error, symptom
@@ -256,9 +309,14 @@ def main():
     parser.add_argument('--limit', type=int, default=0, help='slice of fault sites; zero runs all remaining sites')
     parser.add_argument('--offset', type=int, default=0)
     parser.add_argument('--call', action='append', choices=CLASSES, help='select call classes (default: all)')
+    parser.add_argument('--details', action='store_true', help='emit every anomalous site as a JSON record')
+    parser.add_argument('--recover', action='store_true', help='probe merge/rebase abort or quit before another retry')
+    parser.add_argument('--plain', action='store_true', help='exercise branch rollback with only same-name replacements')
     parser.add_argument('--reject', action='append', default=[], help='fail if the native client has this outcome')
     parser.add_argument('operation', choices=OPS)
     opts = parser.parse_args()
+    if opts.plain and opts.operation not in ('checkout', 'switch'):
+        parser.error('--plain needs checkout or switch')
     env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', LC_ALL='C',
                GIT_TEST_FSYNC='1', GIT_AUTHOR_DATE='1700000000 +0000', GIT_COMMITTER_DATE='1700000000 +0000')
     env['PATH'] = os.pathsep.join((str(overlap.GIT.parent), env.get('PATH', os.defpath)))
@@ -268,9 +326,18 @@ def main():
         results = {}
         for name, exe in (('reference', overlap.GIT), ('native', overlap.FORI)):
             if opts.client in ('both', name):
+                def detail(call, nth, fault, path, problems, result, retry, recovery):
+                    def outcome(p):
+                        return None if p is None else [p.returncode, os.fsdecode(p.stderr[-1000:])]
+                    print('detail', json.dumps(dict(client=name, backend=opts.backend, command=opts.operation,
+                                                   call=call, ordinal=nth, fault=fault, path=os.fsdecode(path),
+                                                   outcomes=sorted(problems), result=outcome(result), retry=outcome(retry),
+                                                   recovery=[outcome(p) for p in recovery])))
+
                 outcomes, examples, tested, total, counts = sweep(base/name, trace, exe, opts.backend,
                                                                    opts.operation, env, opts.errors, opts.call or CLASSES,
-                                                                   opts.limit, opts.offset)
+                                                                   opts.limit, opts.offset, detail if opts.details else None,
+                                                                   opts.recover, opts.plain)
                 results[name] = outcomes
                 print(name, opts.backend, opts.operation, f'sites {tested}/{total}', dict(sorted(counts.items())), flush=True)
                 for key in sorted(examples):

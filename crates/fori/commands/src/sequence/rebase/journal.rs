@@ -75,20 +75,23 @@ impl Opening {
         Ok(opening)
     }
 
-    fn save(&mut self, ctx: &Context<'_>, name: &'static str, data: &[u8]) -> Result<()> {
-        self.0.push((name, state::fresh_rebase_start(ctx, name, data)?));
+    fn save(&mut self, dir: &Path, name: &'static str, data: &[u8]) -> Result<()> {
+        self.0.push((name, state::fresh_rebase_start(dir, name, data)?));
         Ok(())
     }
 
     pub(super) fn check(&self, ctx: &Context<'_>) -> Result<()> {
-        let dir = ctx.repo.layout.git_dir.join("rebase-merge");
-        if !dir.symlink_metadata().map_err(|e| Error::io("inspect", &dir, e))?.is_dir()
+        self.check_at(&ctx.repo.layout.git_dir.join("rebase-merge"))
+    }
+
+    fn check_at(&self, dir: &Path) -> Result<()> {
+        if !dir.symlink_metadata().map_err(|e| Error::io("inspect", dir, e))?.is_dir()
             || self.0.iter().any(|(key, stamp)| !stamp.matches(&dir.join(key)))
         {
             return Err(Error::invalid("initial rebase journal changed during checkout"));
         }
-        for entry in std::fs::read_dir(&dir).map_err(|e| Error::io("read", &dir, e))? {
-            let file = entry.map_err(|e| Error::io("read", &dir, e))?.file_name();
+        for entry in std::fs::read_dir(dir).map_err(|e| Error::io("read", dir, e))? {
+            let file = entry.map_err(|e| Error::io("read", dir, e))?.file_name();
             if !self.0.iter().any(|&(key, _)| file == key) {
                 return Err(Error::invalid("unexpected initial rebase state during checkout"));
             }
@@ -445,8 +448,13 @@ impl Journal {
         before: Id<H>,
         onto: Id<H>,
         request: &Request<'_>,
+        has_autostash: bool,
     ) -> Result<()> {
-        self.header(ctx, branch, before, onto, request, |name, bytes| write(ctx, name, bytes))
+        if has_autostash {
+            self.header(ctx, branch, before, onto, request, |name, bytes| write(ctx, name, bytes))
+        } else {
+            self.start_at(ctx, branch, before, onto, request, None).map(drop)
+        }
     }
 
     pub(super) fn start<H: HashKind>(
@@ -457,11 +465,28 @@ impl Journal {
         onto: Id<H>,
         request: &Request<'_>,
     ) -> Result<Opening> {
-        state::RebaseDir::create(ctx)?;
+        self.start_at(ctx, branch, before, onto, request, Some(self.split(0)?.1))
+    }
+
+    fn start_at<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        branch: &[u8],
+        before: Id<H>,
+        onto: Id<H>,
+        request: &Request<'_>,
+        todo: Option<&[u8]>,
+    ) -> Result<Opening> {
+        // Do not expose an incomplete journal: even --abort needs orig-head.
+        let git_dir = &ctx.repo.layout.git_dir;
+        let draft = crate::effects::claim::Claimed::create(git_dir)?;
         let mut opening = Opening::default();
-        self.header(ctx, branch, before, onto, request, |name, bytes| opening.save(ctx, name, bytes))?;
-        opening.save(ctx, "git-rebase-todo", self.split(0)?.1)?;
-        opening.check(ctx)?;
+        self.header(ctx, branch, before, onto, request, |name, bytes| opening.save(draft.path(), name, bytes))?;
+        if let Some(todo) = todo {
+            opening.save(draft.path(), "git-rebase-todo", todo)?;
+        }
+        opening.check_at(draft.path())?;
+        draft.publish(&git_dir.join("rebase-merge"))?;
         Ok(opening)
     }
 

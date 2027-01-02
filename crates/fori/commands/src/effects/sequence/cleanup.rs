@@ -152,8 +152,11 @@ pub(in crate::effects) fn remove_checked(
     verify()?;
     held.iter().try_for_each(check)?;
     for entry in &held {
-        check(entry)?;
-        fs::remove_file(&entry.0).map_err(|e| Error::io("remove", &entry.0, e))?;
+        fori_core::retry_checked_unlink(|| {
+            check(entry).map_err(std::io::Error::other)?;
+            fs::remove_file(&entry.0)
+        })
+        .map_err(|e| Error::io("remove verified marker", &entry.0, e))?;
     }
     for (_, _, lock, _) in held {
         lock.unlock()?;
@@ -184,9 +187,11 @@ struct Locks<'a> {
 impl Locks<'_> {
     fn release_one(&mut self) -> std::io::Result<()> {
         let Some((name, stamp)) = self.names.pop() else { return Ok(()) };
-        stamp.check(self.dir, Path::new(&name))?;
-        unlinkat(self.dir, &name, AtFlags::empty())?;
-        Ok(())
+        fori_core::retry_checked_unlink(|| {
+            stamp.check(self.dir, Path::new(&name))?;
+            unlinkat(self.dir, &name, AtFlags::empty())?;
+            Ok(())
+        })
     }
 }
 impl Drop for Locks<'_> {
@@ -389,18 +394,22 @@ fn retire_to(
         for ((name, stamp), (lock, guard)) in files.iter().zip(&locks.names) {
             let path = private.join(name);
             before_remove(&path)?;
-            same(private)?;
-            if let Some((name, held)) = absent_autostash {
-                held.check(&pin, Path::new(name)).map_err(|e| Error::io("verify lock", private.join(name), e))?;
-                match statat(&pin, "autostash", AtFlags::SYMLINK_NOFOLLOW) {
-                    Err(rustix::io::Errno::NOENT) => {}
-                    Err(e) => return Err(Error::io("verify autostash", private.join("autostash"), e.into())),
-                    Ok(_) => return Err(Error::invalid("unexpected autostash during retirement")),
+            fori_core::retry_checked_unlink(|| {
+                same(private).map_err(std::io::Error::other)?;
+                if let Some((name, held)) = absent_autostash {
+                    held.check(&pin, Path::new(name))?;
+                    match statat(&pin, "autostash", AtFlags::SYMLINK_NOFOLLOW) {
+                        Err(rustix::io::Errno::NOENT) => (),
+                        Err(e) => return Err(e.into()),
+                        Ok(_) => return Err(std::io::Error::other("unexpected autostash during retirement")),
+                    }
                 }
-            }
-            guard.check(&pin, Path::new(lock)).map_err(|e| Error::io("verify lock", private.join(lock), e))?;
-            stamp.check(&pin, Path::new(name)).map_err(|e| Error::io("verify marker", &path, e))?;
-            unlinkat(&pin, name, AtFlags::empty()).map_err(|e| Error::io("remove", path, e.into()))?;
+                guard.check(&pin, Path::new(lock))?;
+                stamp.check(&pin, Path::new(name))?;
+                unlinkat(&pin, name, AtFlags::empty())?;
+                Ok(())
+            })
+            .map_err(|e| Error::io("remove verified journal marker", path, e))?;
         }
         while let Some((name, _)) = locks.names.last() {
             before_remove(&private.join(name))?;
@@ -408,8 +417,11 @@ fn retire_to(
             locks.release_one().map_err(|e| Error::io("unlock", private, e))?;
         }
         before_remove(private)?;
-        same(private)?;
-        fs::remove_dir(private).map_err(|e| Error::io("remove", private, e))
+        fori_core::retry_checked_unlink(|| {
+            same(private).map_err(std::io::Error::other)?;
+            fs::remove_dir(private)
+        })
+        .map_err(|e| Error::io("remove", private, e))
     };
     cleanup().inspect_err(|_| {
         if same(private).is_ok() {

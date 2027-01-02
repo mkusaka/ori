@@ -1712,10 +1712,7 @@ fn start<H: HashKind>(
     if mails.is_some() && captured.is_none() {
         state::Apply::create(ctx)?;
     } else if !request.apply && (request.interactive || request.autostash) {
-        if captured.is_none() {
-            state::RebaseDir::create(ctx)?;
-        }
-        journal.open(ctx, branch, before, onto, &request)?;
+        journal.open(ctx, branch, before, onto, &request, captured.is_some())?;
     }
     if request.apply {
         let dir = ctx.repo.layout.git_dir.join("rebase-apply");
@@ -2353,8 +2350,7 @@ impl<H: HashKind> Chain<H> {
         };
         if early {
             if !request.autostash {
-                state::RebaseDir::create(ctx)?;
-                journal.open(ctx, branch, original, self.start.tip, request)?;
+                journal.open(ctx, branch, original, self.start.tip, request, false)?;
             }
             if let state::Publication::Stopped = journal.advance(ctx, 0)? {
                 return Ok(ExitStatus::Failure);

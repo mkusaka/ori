@@ -176,6 +176,46 @@ fn checkout_discards_only_the_observed_preimage() -> TestResult {
 }
 
 #[test]
+fn retired_blobs_restore_only_free_paths_in_the_original_parent() -> TestResult {
+    let scratch = Scratch::new("blob-rollback")?;
+    let root = &scratch.0;
+    let mut config = Config::default();
+    config.parse(fori_repo::Source { scope: fori_repo::Scope::Local, file: None }, b"[core]\nignorecase=false\n")?;
+    let mut tree = Worktree::open(root, &config)?;
+    let (peer, link, tool) = (RepoPath::new(b"peer")?, RepoPath::new(b"out/link")?, RepoPath::new(b"out/tool")?);
+    fs::create_dir(root.join("out"))?;
+    fs::write(root.join("peer"), b"original")?;
+    fs::write(root.join("out/tool"), b"original")?;
+    symlink("tool", root.join("out/link"))?;
+    let item = Item { mode: 0o100644, id: Id::<Sha256>::null() };
+    let plan = Plan {
+        removals: vec![link, tool, peer],
+        expected: vec![tree.stat(link)?, tree.stat(tool)?, tree.stat(peer)?],
+        prune_only: vec![],
+        directories: vec![],
+        files: vec![(peer, item)],
+        edits: vec![],
+    };
+    tree.save_checkout_inputs(None, &plan, &[], &[true; 3]);
+    assert!(
+        tree.execute(&plan, |_| {
+            fs::write(root.join("peer"), b"new peer").map_err(|e| fori_core::Error::io("write peer", root, e))?;
+            Ok(vec![b"destination".to_vec()])
+        })
+        .is_err()
+    );
+    assert!(!root.join("out").exists());
+    assert!(tree.restore_retired_blob(2, peer, || Ok((0o100644, b"original".to_vec()))).is_err());
+    tree.restore_retired_blob(0, link, || Ok((0o120000, b"tool".to_vec())))?;
+    tree.restore_retired_blob(1, tool, || Ok((0o100755, b"original".to_vec())))?;
+    assert_eq!(fs::read(root.join("peer"))?, b"new peer");
+    assert_eq!(fs::read_link(root.join("out/link"))?, PathBuf::from("tool"));
+    assert_ne!(fs::metadata(root.join("out/tool"))?.mode() & 0o100, 0);
+    tree.release_inputs(false)?;
+    Ok(())
+}
+
+#[test]
 fn modes_and_stats_follow_the_written_file() -> TestResult {
     let scratch = Scratch::new("stats")?;
     let tree = Worktree::open(&scratch.0, &Config::default())?;

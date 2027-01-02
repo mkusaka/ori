@@ -788,6 +788,96 @@ pub(super) fn merge_preimages<H: HashKind>(
     Ok(proven)
 }
 
+#[derive(Default)]
+pub(super) struct BackedInputs<H: HashKind> {
+    pub(super) mask: Vec<bool>,
+    names: Vec<u8>,
+    files: Vec<(usize, usize, Item<H>)>,
+}
+
+impl<H: HashKind> BackedInputs<H> {
+    pub(super) fn covers(&self, removals: usize) -> bool {
+        removals != 0 && self.files.len() == removals
+    }
+
+    pub(super) fn restore(&self, work: &Worktree, store: &ObjectStore<H>, unchanged: bool) {
+        let mut reader = store.reader();
+        let mut start = 0;
+        for &(slot, end, item) in &self.files {
+            let name = &self.names[start..end];
+            start = end;
+            let restore = RepoPath::new(name).and_then(|path| {
+                work.restore_retired_blob(slot, path, || {
+                    if !unchanged {
+                        return Err(Error::invalid("index changed during checkout"));
+                    }
+                    let mut data = Vec::new();
+                    if reader.read(&item.id, &mut data)? != ObjectKind::Blob
+                        || fori_core::hash_object::<H>(ObjectKind::Blob, &data)? != item.id
+                    {
+                        return Err(Error::corrupt("invalid checkout preimage blob"));
+                    }
+                    Ok((item.mode, data))
+                })
+            });
+            if let Err(error) = restore {
+                eprintln!("error: cannot restore '{}' from the old index: {error}", String::from_utf8_lossy(name));
+            }
+        }
+    }
+}
+
+// A cache hit is usable only when a checkout of the old index can produce
+// the bytes without an external filter or a potentially lossy conversion.
+pub(super) fn rollback_blobs<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    base: &Snapshot<H>,
+    plan: &Plan<'_, H>,
+    same_raw_rules: bool,
+) -> Result<BackedInputs<H>> {
+    let mut cursor = base.index.cursor();
+    let symlinks = ctx.repo.config.boolean("core.symlinks", true)?;
+    let mut attrs = (!same_raw_rules)
+        .then(|| fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, blobs(store, "expected attribute blob")))
+        .transpose()?;
+    let stamp = base.timestamp();
+    let empty = fori_core::hash_object::<H>(ObjectKind::Blob, b"")?;
+    let mut backed = BackedInputs {
+        mask: Vec::with_capacity(plan.removals.len()),
+        names: Vec::new(),
+        files: Vec::with_capacity(plan.removals.len()),
+    };
+    for (slot, (name, file)) in plan.removals.iter().zip(&plan.expected).enumerate() {
+        let path = name.as_bytes();
+        let clean = if let Some(f) = file
+            && f.nlink == 1
+            && let Some(e) = cursor.get(path, 0)?
+            && !e.flags.assume_valid
+            && !e.flags.skip_worktree
+            && !e.flags.intent_to_add
+            && e.stat == f.stat
+            && stamp.sec != 0
+            && !e.stat.is_racy(e.mode, stamp, true)
+            && (e.stat.size != 0 || e.id == empty)
+            && (matches!(f.mode, 0o100644 | 0o100755) && e.mode == f.mode
+                || symlinks && f.mode & 0o170000 == 0o120000 && e.mode == 0o120000)
+        {
+            let raw = e.mode == 0o120000
+                || attrs.as_mut().is_none_or(|attrs| matches!(attrs.would_convert_observed(path), Ok(false)));
+            raw.then_some(Item { id: e.id, mode: e.mode })
+        } else {
+            None
+        };
+        backed.mask.push(clean.is_some());
+        if let Some(item) = clean {
+            backed.names.extend_from_slice(path);
+            backed.files.push((slot, backed.names.len(), item));
+        }
+    }
+    Ok(backed)
+}
+
 pub(super) fn index_identity<H: HashKind>(snapshot: &Snapshot<H>) -> (Option<(u64, u64, StatData)>, Id<H>) {
     use fori_core::FileDigest;
     use std::os::unix::fs::MetadataExt;
@@ -834,18 +924,19 @@ impl<H: HashKind> Prepared<H> {
         merge: Option<&[Option<Id<H>>]>,
         local: bool,
     ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
-        let cleanup = self.checkout_cleanup(base, plan, retain_restored, merge, local);
+        let cleanup = self.checkout_cleanup(base, plan, retain_restored, merge, local, &|_, _| {});
         move |ctx, work, stats| cleanup(ctx, work, stats, None)
     }
 
-    pub(super) fn checkout_cleanup(
+    pub(super) fn checkout_cleanup<'a>(
         &self,
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
         retain_restored: bool,
         merge: Option<&[Option<Id<H>>]>,
         local: bool,
-    ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData], Option<&Snapshot<H>>) + use<H> {
+        restore_blobs: &'a dyn Fn(&Worktree, bool),
+    ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData], Option<&Snapshot<H>>) + use<'a, H> {
         let merge = merge.map(|proof| {
             plan.edits
                 .iter()
@@ -889,10 +980,8 @@ impl<H: HashKind> Prepared<H> {
                 let path = &names[start..end];
                 start = end;
                 let entry = tracked.as_mut().map(|cursor| cursor.get(path, 0));
-                // Git resets only tracked paths after ort fails. New outputs stay untracked.
-                if reset.is_some() && !matches!(entry, Some(Ok(Some(_)))) {
-                    continue;
-                }
+                // A newly created output can block the same merge on retry.
+                // Just like a replaced path, discard it only with its exact write proof.
                 let (keep, restore) = match (entry, &merge) {
                     (Some(Ok(Some(e))), Some(proof)) => {
                         let restore = proof.get(i) == Some(&true);
@@ -934,6 +1023,7 @@ impl<H: HashKind> Prepared<H> {
             if unchanged && (merge.is_some() || local) {
                 work.restore_unopened();
             }
+            restore_blobs(work, unchanged);
         }
     }
 
@@ -1174,6 +1264,7 @@ pub(super) enum Rules<'a, H: HashKind> {
     Snapshot,
     Worktree,
     Indexed,
+    TrackRaw(&'a mut bool),
     Paths(&'a std::collections::HashMap<Vec<u8>, Id<H>>, &'a mut Vec<&'static str>),
     Prefix(&'a mut fori_repo::Attributes),
 }
@@ -1191,7 +1282,9 @@ pub(super) fn prepare_with_attributes<H: HashKind>(
         Rules::Paths(incoming, _) => {
             Some(fori_work::Cleaner::for_path_checkout(&ctx.repo, &base.index, read_rules, incoming, None)?)
         }
-        Rules::Worktree | Rules::Indexed => Some(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, read_rules)?),
+        Rules::Worktree | Rules::Indexed | Rules::TrackRaw(_) => {
+            Some(fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, read_rules)?)
+        }
         _ => None,
     };
     let mut reader = store.reader();
@@ -1217,7 +1310,20 @@ pub(super) fn prepare_with_attributes<H: HashKind>(
         let recipe = if item.mode & 0o170000 == 0o100000 {
             let resolved = match (&mut rules, &mut local, &mut attrs) {
                 (Rules::Prefix(attrs), _, _) => attrs.query(path.as_bytes(), false),
-                (Rules::Indexed, Some(cleaner), _) => cleaner.indexed_attributes(path.as_bytes())?,
+                (rule @ (Rules::Indexed | Rules::TrackRaw(_)), Some(cleaner), _) => {
+                    let resolved = cleaner.indexed_attributes(path.as_bytes())?;
+                    if let Rules::TrackRaw(raw) = rule
+                        && **raw
+                    {
+                        // These worktree-first rules also describe the outgoing file.
+                        **raw = !config.auto
+                            && !config.input
+                            && [b"text".as_slice(), b"crlf", b"eol", b"filter", b"ident", b"working-tree-encoding"]
+                                .into_iter()
+                                .all(|name| resolved.get(name) == fori_repo::Attribute::Unspecified);
+                    }
+                    resolved
+                }
                 (Rules::Paths(_, endings), Some(cleaner), _) => {
                     let attrs = cleaner.indexed_attributes(path.as_bytes())?;
                     endings.push(fori_work::eol_attr(&attrs));
@@ -1471,10 +1577,13 @@ pub(super) fn materialize_paths<H: HashKind>(
                 failed_write(&stats);
             }
         })?;
+    let failures = failed.saturating_add(omitted);
     if let Some(session) = session {
         *session = resumed;
+    } else if failures != 0 {
+        // A whole checkout cannot publish the index with an omitted response.
+        failed_write(&stats);
     }
-    let failures = failed.saturating_add(omitted);
     let status = if failed != 0 {
         ExitStatus::Negative
     } else if omitted != 0 {

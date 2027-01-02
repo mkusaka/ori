@@ -1351,7 +1351,7 @@ pub(super) fn clear_after_switch<H: HashKind>(
     // issue a deletion, even when AUTO_MERGE is missing.
     refs::cleanup_auto_merge(ctx, store, committer)?;
     check()?;
-    crate::effects::sequence::after_switch(ctx, conflict);
+    crate::effects::sequence::after_switch(ctx, conflict)?;
     refs::cleanup_auto_merge(ctx, store, committer)
 }
 
@@ -1769,6 +1769,8 @@ fn install_checked<H: HashKind>(
                     operation,
                     Operation::HardReset | Operation::Checkout | Operation::ForceCheckout | Operation::DiscardChanges
                 ));
+    let branch_checkout =
+        standalone && matches!(operation, Operation::Checkout | Operation::ForceCheckout | Operation::DiscardChanges);
     let hard_reset = matches!(operation, Operation::HardReset | Operation::StashReset);
     let restore_saved = operation == Operation::RestoreSaved;
     let read_patterns = operation == Operation::Reapply || restore_saved;
@@ -2928,6 +2930,7 @@ fn install_checked<H: HashKind>(
         && !plan.files.is_empty()
         && std::fs::read_dir(ctx.root()?)
             .is_ok_and(|mut dir| dir.all(|entry| entry.is_ok_and(|e| e.file_name() == ".git")));
+    let mut same_raw_rules = false;
     let mut prepared = if local_child {
         let fallback = checkout_index::use_worktree_attributes(base, &plan)?;
         checkout_index::prepare_resolved(ctx, objects, base, destination, &plan, fallback)?
@@ -2944,7 +2947,29 @@ fn install_checked<H: HashKind>(
         incoming
     } else {
         let source = overlay.as_ref().map_or(destination, |o| o.attributes(destination));
-        checkout_index::prepare(ctx, objects, base, source, &plan)?
+        if branch_checkout
+            && !collapsed
+            && overlay.is_none()
+            && obstructions.is_empty()
+            && displaced.is_empty()
+            && directory_aliases.is_empty()
+            && plan.removals.len() == plan.files.len()
+            && plan.edits.len() == plan.files.len()
+            && plan.files.iter().all(|(_, item)| matches!(item.mode, 0o100644 | 0o100755))
+            && checkout_index::use_worktree_attributes(base, &plan)?
+        {
+            same_raw_rules = true;
+            checkout_index::prepare_planned(
+                ctx,
+                objects,
+                base,
+                source,
+                &plan,
+                checkout_index::Rules::TrackRaw(&mut same_raw_rules),
+            )?
+        } else {
+            checkout_index::prepare(ctx, objects, base, source, &plan)?
+        }
     };
     if let Some((commit, reference)) = branch {
         prepared.source = Some(commit);
@@ -3056,15 +3081,33 @@ fn install_checked<H: HashKind>(
         checkout_index::preflight_index(ctx, objects, base, &plan)?;
     }
     let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
-    // A smudge can invalidate the stash after earlier paths have been replaced.
-    // Keep plain stash reset's completed-output retry behavior.
-    let standalone = standalone && (stash_check.is_none() || prepared.has_filters() || recover_inputs);
+    // The stash is already published; a failed reset must not turn a still
+    // modified worktree path into a deletion on the next push.
     let local = standalone
         && !plan.removals.is_empty()
-        && (recover_inputs || unpack || discard || !exclusions.is_empty() || !directory_aliases.is_empty());
+        && (branch_checkout
+            || recover_inputs
+            || unpack
+            || discard
+            || !exclusions.is_empty()
+            || !directory_aliases.is_empty());
+    let backed = if branch_checkout && local && !collapsed && !crate::submodule::children::partial(&ctx.repo) {
+        checkout_index::rollback_blobs(ctx, objects, base, &plan, same_raw_rules)?
+    } else {
+        checkout_index::BackedInputs::default()
+    };
+    let restore_blobs = |work: &Worktree, unchanged| backed.restore(work, objects, unchanged);
     // A populated gitlink can remain, and a folded rename covers the old name with the new output.
     let guarded = local || standalone && discard && plan.removals.is_empty();
-    let check_outputs = guarded.then(|| {
+    // Without a callback or inode backup there is no extra publication check
+    // on the ordinary branch path. Rollback still proves each output before removal.
+    let plain_branch = operation == Operation::Switch
+        && !recover_inputs
+        && !prepared.has_filters()
+        && backed.covers(plan.removals.len())
+        && exclusions.is_empty()
+        && directory_aliases.is_empty();
+    let check_outputs = (guarded && !plain_branch).then(|| {
         covered.sort_unstable();
         prepared.remember_outputs();
         let outputs = crate::restore::output_check(&plan, &covered, false);
@@ -3073,7 +3116,14 @@ fn install_checked<H: HashKind>(
             stash_check.map_or(Ok(()), |check| check(ctx))
         }
     });
-    let cleanup = prepared.checkout_cleanup(base, &plan, retain_restored, preimages.as_deref(), guarded || unpack);
+    let cleanup = prepared.checkout_cleanup(
+        base,
+        &plan,
+        retain_restored,
+        preimages.as_deref(),
+        guarded || unpack,
+        &restore_blobs,
+    );
     let check_index = unpack.then(|| checkout_index::index_guard(base));
     let after_unpack = || -> Result<()> {
         verify_recursive_patterns()?;
@@ -3087,10 +3137,14 @@ fn install_checked<H: HashKind>(
         Ok(())
     };
     let save_inputs = |work: &mut Worktree| {
+        if same_raw_rules && !ignore_case && plain_branch {
+            work.track_clean_replacements(plan.removals.len());
+            return Ok(());
+        }
         for (&name, &old) in &directory_aliases {
             work.record_directory_alias(name, old);
         }
-        crate::restore::save_displaced(
+        crate::restore::save_displaced_or_backed(
             ctx,
             work,
             &plan,
@@ -3099,6 +3153,7 @@ fn install_checked<H: HashKind>(
                 .map(Vec::as_slice)
                 .chain(obstructions.iter().map(|(name, _)| name.as_slice()))
                 .chain(directory_aliases.values().map(|path| path.as_bytes())),
+            &backed.mask,
         )
     };
     if collapsed {
@@ -3219,6 +3274,7 @@ fn install_checked<H: HashKind>(
     })();
     if result.is_err() {
         work.restore_unopened();
+        restore_blobs(&work, base.unchanged(&ctx.repo.layout.index_file));
     }
     let mut failed_strategy = false;
     let result = result.and_then(|stats| {

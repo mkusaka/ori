@@ -1,4 +1,4 @@
-//! Operation-specific state: cleanup after switching is best effort, reset is not.
+//! Operation-specific state for rebase, switch and bisect.
 use crate::Context;
 use fori_core::{Error, HashKind, Id, Result};
 use fori_refs::{RefName, RefStore, Target};
@@ -11,10 +11,6 @@ pub(crate) struct RebaseDir(PathBuf);
 impl RebaseDir {
     fn at(ctx: &Context<'_>) -> Self {
         Self(ctx.repo.layout.git_dir.join("rebase-merge"))
-    }
-    pub(crate) fn create(ctx: &Context<'_>) -> Result<()> {
-        let Self(dir) = Self::at(ctx);
-        fs::create_dir(&dir).map_err(|e| Error::io("mkdir", dir, e))
     }
     pub(crate) fn create_saved(ctx: &Context<'_>, receipt: &[u8]) -> Result<()> {
         // Pin before publishing the journal name. Only rmdir our still-empty inode.
@@ -134,12 +130,13 @@ impl<H: HashKind> SquashSwitch<H> {
     }
 }
 
-pub(crate) fn after_switch(ctx: &Context<'_>, conflict: bool) {
-    for file in ["SQUASH_MSG", "MERGE_HEAD", "MERGE_LABELS", "MERGE_RR", "MERGE_MSG", "MERGE_MODE"] {
-        if !conflict || file != "MERGE_LABELS" {
-            let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join(file));
-        }
-    }
+pub(crate) fn after_switch(ctx: &Context<'_>, conflict: bool) -> Result<()> {
+    super::cleanup::remove(
+        ["SQUASH_MSG", "MERGE_HEAD", "MERGE_LABELS", "MERGE_RR", "MERGE_MSG", "MERGE_MODE"]
+            .into_iter()
+            .filter(|&file| !conflict || file != "MERGE_LABELS")
+            .map(|file| ctx.repo.layout.git_dir.join(file)),
+    )
 }
 pub(crate) fn bisect_checked(ctx: &Context<'_>, unexpected: bool) -> Result<()> {
     // Git creates the ancestry sentinel privately, unlike the other state files.

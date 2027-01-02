@@ -1349,8 +1349,11 @@ impl Guard {
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        if self.stamp.matches(&self.path) {
-            let _ = fs::remove_file(&self.path);
+        let cleanup = || {
+            if self.stamp.matches(&self.path) { fs::remove_file(&self.path) } else { Ok(()) }
+        };
+        if let Err(error) = fori_core::retry_checked_unlink(cleanup) {
+            eprintln!("warning: cannot remove '{}': {error}", self.path.display());
         }
     }
 }

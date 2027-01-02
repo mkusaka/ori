@@ -366,19 +366,19 @@ impl OwnedFile {
     }
 
     fn cleanup(&self) {
-        let result = self.unlink();
-        let result = if result.as_ref().is_err_and(retryable_unlink) {
-            // Revalidate the name and directory; never retry a bare unlink.
-            self.unlink()
-        } else {
-            result
-        };
+        let result = retry_checked_unlink(|| self.unlink());
         if let Err(e) = result
             && (e.kind() != io::ErrorKind::NotFound || self.moved())
         {
             let _ = writeln!(io::stderr(), "warning: unable to remove '{}': {e}", self.path.display());
         }
     }
+}
+
+/// Retry transient cleanup once. The closure must recheck ownership before each unlink.
+pub fn retry_checked_unlink(mut checked: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let result = checked();
+    if result.as_ref().is_err_and(retryable_unlink) { checked() } else { result }
 }
 
 fn retryable_unlink(error: &io::Error) -> bool {

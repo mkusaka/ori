@@ -48,6 +48,7 @@ struct Slot {
     leaf: String,
     proof: usize,
     deletion: bool,
+    blob: bool,
     parent: OnceLock<Identity>,
     moved: OnceLock<Input>,
     opened: OnceLock<()>,
@@ -56,8 +57,7 @@ struct Slot {
 
 pub(super) struct Preimages {
     pub(super) local: bool,
-    directory: File,
-    location: PathBuf,
+    staging: Option<(File, PathBuf)>,
     slots: BTreeMap<Vec<u8>, Slot>,
     pruned: Mutex<BTreeMap<Vec<u8>, Pruned>>,
     // Only directories created in place of a retired blocker, never pre-existing parents.
@@ -70,10 +70,10 @@ pub(super) struct Preimages {
 
 impl Preimages {
     pub(super) fn new<H: HashKind>(
-        directory: File,
-        location: PathBuf,
+        staging: Option<(File, PathBuf)>,
         plan: &Plan<'_, H>,
         proven: impl IntoIterator<Item = bool>,
+        blobs: &[bool],
         local: bool,
     ) -> Self {
         let mut slots = BTreeMap::new();
@@ -97,7 +97,7 @@ impl Preimages {
                     .insert(path.as_bytes().to_vec(), Slot { leaf: i.to_string(), proof, deletion, ..Slot::default() });
             }
         }
-        if local && slots.len() != plan.removals.len() {
+        if local && staging.is_some() && slots.len() != plan.removals.len() {
             // Files below a displaced directory and blockers above outputs are not index edits.
             let mut next = plan.files.len() + plan.edits.len();
             for path in &plan.removals {
@@ -110,10 +110,18 @@ impl Preimages {
                 }
             }
         }
+        for (name, &blob) in plan.removals.iter().zip(blobs) {
+            if blob {
+                if let Some(slot) = slots.get_mut(name.as_bytes()) {
+                    slot.blob = true;
+                } else {
+                    slots.insert(name.as_bytes().to_vec(), Slot { blob: true, ..Slot::default() });
+                }
+            }
+        }
         Self {
             local,
-            directory,
-            location,
+            staging,
             slots,
             pruned: Mutex::default(),
             created: Mutex::default(),
@@ -122,8 +130,12 @@ impl Preimages {
         }
     }
 
+    fn directory(&self) -> rustix::io::Result<&File> {
+        self.staging.as_ref().map(|(dir, _)| dir).ok_or(Errno::INVAL)
+    }
+
     fn stat(&self, slot: &Slot) -> rustix::io::Result<Input> {
-        fs::statat(&self.directory, slot.leaf.as_str(), AtFlags::SYMLINK_NOFOLLOW).map(Input::from)
+        fs::statat(self.directory()?, slot.leaf.as_str(), AtFlags::SYMLINK_NOFOLLOW).map(Input::from)
     }
 
     pub(super) fn has_pruned(&self) -> bool {
@@ -131,11 +143,11 @@ impl Preimages {
     }
 
     pub(super) fn removed_directory(&self, name: &[u8]) -> bool {
-        self.slots.get(name).is_some_and(|s| s.parent.get().is_some() && s.moved.get().is_none())
+        self.slots.get(name).is_some_and(|s| !s.blob && s.parent.get().is_some() && s.moved.get().is_none())
     }
 
     pub(super) fn saved(&self, name: &[u8]) -> bool {
-        self.slots.get(name).is_some_and(|slot| slot.moved.get().is_some())
+        self.slots.get(name).is_some_and(|slot| slot.moved.get().is_some() || slot.blob && slot.parent.get().is_some())
     }
 
     pub(super) fn save(
@@ -155,7 +167,16 @@ impl Preimages {
             Some(id) => id,
             None => *parent.insert(identity(&fs::fstat(dir)?)),
         };
-        match fs::renameat_with(dir, leaf, &self.directory, slot.leaf.as_str(), RenameFlags::NOREPLACE) {
+        if slot.blob {
+            if Input::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?) != expected {
+                return Err(Errno::AGAIN);
+            }
+            fs::unlinkat(dir, leaf, AtFlags::empty())?;
+            slot.parent.set(parent).map_err(|_| Errno::EXIST)?;
+            return Ok(true);
+        }
+        let staging = self.directory()?;
+        match fs::renameat_with(dir, leaf, staging, slot.leaf.as_str(), RenameFlags::NOREPLACE) {
             Ok(()) => (),
             // A linked worktree may be on another mount. Keep the blob-based recovery there.
             Err(e)
@@ -174,7 +195,7 @@ impl Preimages {
         // A rename changes ctime. Do not accept a peer substitution between stat and rename.
         expected.metadata.stat.ctime = held.metadata.stat.ctime;
         if held != expected {
-            fs::renameat_with(&self.directory, slot.leaf.as_str(), dir, leaf, RenameFlags::NOREPLACE)?;
+            fs::renameat_with(staging, slot.leaf.as_str(), dir, leaf, RenameFlags::NOREPLACE)?;
             return Err(Errno::AGAIN);
         }
         slot.parent.set(parent).map_err(|_| Errno::EXIST)?;
@@ -207,7 +228,8 @@ impl Preimages {
         self.slots
             .iter()
             .filter(|(name, s)| {
-                s.parent.get().is_some()
+                !s.blob
+                    && s.parent.get().is_some()
                     && (s.opened.get().is_none()
                         || self.replacement(name).is_some_and(|dir| dir.is_some())
                         || s.moved.get().is_none() && s.restored.get().is_some())
@@ -234,15 +256,26 @@ impl Preimages {
         );
     }
 
+    pub(super) fn retired_blob(&self, name: &[u8]) -> Option<bool> {
+        let slot = self.slots.get(name)?;
+        (slot.blob && slot.parent.get().is_some())
+            .then(|| slot.opened.get().is_none() || slot.restored.get() == Some(&Ok(())))
+    }
+
     // Rebuild only the empty parents this checkout actually removed. A new
     // directory at a pruned name belongs to a peer, even if it is empty.
-    pub(super) fn restore_missing(&self, root: BorrowedFd<'_>, name: &[u8]) -> rustix::io::Result<()> {
+    pub(super) fn restore_missing(
+        &self,
+        root: BorrowedFd<'_>,
+        name: &[u8],
+        restore: impl FnOnce(BorrowedFd<'_>, &[u8]) -> rustix::io::Result<()>,
+    ) -> rustix::io::Result<()> {
         let slot = self.slots.get(name).ok_or(Errno::INVAL)?;
         let mut expected = *slot.parent.get().ok_or(Errno::INVAL)?;
         let mut dirs = self.pruned.lock().map_err(|_| Errno::AGAIN)?;
         // Verify the original parent chain before creating even its first component.
         let mut chain = Vec::new();
-        let directory = slot.moved.get().is_none();
+        let directory = !slot.blob && slot.moved.get().is_none();
         if directory {
             chain.push(name);
         }
@@ -294,7 +327,7 @@ impl Preimages {
             return Err(Errno::AGAIN);
         }
         if let Some(leaf) = leaf {
-            self.restore(name, fd, leaf);
+            restore(fd, leaf)?;
         }
         Ok(())
     }
@@ -367,7 +400,7 @@ impl Preimages {
             #[cfg(not(target_os = "linux"))]
             return Err(Errno::NOTSUP);
         };
-        let pin = fs::openat(&self.directory, slot.leaf.as_str(), options, Mode::empty())?;
+        let pin = fs::openat(self.directory()?, slot.leaf.as_str(), options, Mode::empty())?;
         if Input::from(fs::fstat(&pin)?) != expected || self.stat(slot)? != expected {
             return Err(Errno::AGAIN);
         }
@@ -414,7 +447,7 @@ impl Preimages {
         };
         slot.restored.get_or_init(|| {
             self.change_link(slot, held, false, |current| {
-                match fs::renameat_with(&self.directory, slot.leaf.as_str(), dir, leaf, RenameFlags::NOREPLACE) {
+                match fs::renameat_with(self.directory()?, slot.leaf.as_str(), dir, leaf, RenameFlags::NOREPLACE) {
                     // Only compensate a known failed rename. An I/O error can have an ambiguous outcome.
                     Err(Errno::NOSPC) => self.relink(slot, current, dir, leaf),
                     result => result,
@@ -428,7 +461,8 @@ impl Preimages {
     fn relink(&self, slot: &Slot, mut held: Input, dir: BorrowedFd<'_>, leaf: &[u8]) -> rustix::io::Result<()> {
         let source = slot.leaf.as_str();
         let pin = self.pin(slot, held)?;
-        fs::linkat(&self.directory, source, dir, leaf, AtFlags::empty())?;
+        let staging = self.directory()?;
+        fs::linkat(staging, source, dir, leaf, AtFlags::empty())?;
         // Only ctime and the additional link may change. Keep both names on
         // disagreement, including an edit through a descriptor opened earlier.
         let linked = Input::from(fs::fstat(&pin)?);
@@ -440,12 +474,16 @@ impl Preimages {
         {
             return Err(Errno::AGAIN);
         }
-        fs::unlinkat(&self.directory, source, AtFlags::empty())
+        fs::unlinkat(staging, source, AtFlags::empty())
     }
 
     pub(super) fn release(self, published: bool, mut backed: impl FnMut(usize) -> bool) -> Result<()> {
+        let Some((dir, location)) = &self.staging else { return Ok(()) };
         let mut error = None;
         for (name, slot) in &self.slots {
+            if slot.blob {
+                continue;
+            }
             let restored = slot.restored.get();
             let blocked = !self.local && matches!(restored, Some(Err(Errno::EXIST | Errno::AGAIN)));
             let result = match (restored, self.stat(slot)) {
@@ -463,7 +501,7 @@ impl Preimages {
                             if blocked && (!backed(slot.proof) || self.stat(slot)? != current) {
                                 return Err(Errno::AGAIN);
                             }
-                            fs::unlinkat(&self.directory, slot.leaf.as_str(), AtFlags::empty())
+                            fs::unlinkat(dir, slot.leaf.as_str(), AtFlags::empty())
                         })
                     })
                 }
@@ -472,7 +510,7 @@ impl Preimages {
                 (_, Err(e)) => Err(e),
             };
             if let Err(e) = result {
-                let file = self.location.join(&slot.leaf);
+                let file = location.join(&slot.leaf);
                 let kind = if self.local { "checkout" } else { "merge" };
                 let action = match (self.local, matches!(slot.restored.get(), Some(Err(_)))) {
                     (true, true) => "restore saved checkout input",
@@ -489,16 +527,16 @@ impl Preimages {
             }
         }
         let remove = || -> rustix::io::Result<()> {
-            let pin = fs::fstat(&self.directory)?;
-            let current = fs::statat(fs::CWD, &self.location, AtFlags::SYMLINK_NOFOLLOW)?;
+            let pin = fs::fstat(dir)?;
+            let current = fs::statat(fs::CWD, location, AtFlags::SYMLINK_NOFOLLOW)?;
             if (pin.st_dev, pin.st_ino) != (current.st_dev, current.st_ino) {
                 return Err(Errno::AGAIN);
             }
-            fs::unlinkat(fs::CWD, &self.location, AtFlags::REMOVEDIR)
+            fs::unlinkat(fs::CWD, location, AtFlags::REMOVEDIR)
         };
         let action = if self.local { "remove checkout staging directory" } else { "remove merge staging directory" };
         let removed = retry_cleanup(remove);
-        error.map_or_else(|| removed.map_err(|e| Error::io(action, self.location, e.into())), Err)
+        error.map_or_else(|| removed.map_err(|e| Error::io(action, location, e.into())), Err)
     }
 }
 
@@ -541,7 +579,7 @@ fn release_cleans_verified_merge_inputs_but_preserves_a_peer_edit()
         let super::Decision::Ready(plan) = super::plan::<fori_core::Sha1>([], super::Mode::Discard)? else {
             return Err("empty plan refused".into());
         };
-        let mut saved = Preimages::new(File::open(&stage)?, stage.clone(), &plan, [], false);
+        let mut saved = Preimages::new(Some((File::open(&stage)?, stage.clone())), &plan, [], &[], false);
         let slot = Slot { leaf: "0".into(), ..Slot::default() };
         assert!(slot.restored.set(Err(restore_error)).is_ok());
         let file = stage.join(&slot.leaf);

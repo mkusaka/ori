@@ -144,7 +144,28 @@ publication differences, retained locks and the outcome of a fault-free
 retry. It pairs client results by class, not raw ordinal. `--reject OUTCOME`
 turns a named native outcome into a regression assertion. An interrupted
 operation can already have published, or legitimately require continue or
-abort; the runner does not mutate that state to make the retry pass.
+abort; the direct retry does not mutate that state to make it pass. `--recover`
+then probes merge/rebase abort, or quit for an already-published result, before
+one more retry. `--details` emits JSON
+records keyed by client, backend, command, call, fault and file, with the
+original, retry and recovery diagnostics. `checkout` and `switch` refresh
+the copied index before the trial and test an executable deletion, symlink
+removal and a converted input in addition to a plain replacement. Use `--plain`
+for same-name replacements that must not allocate an inode backup.
+
+`reported success` counts call faults, not necessarily incomplete commands.
+The interposer counts calls that would have returned ENOENT too. A clean
+publication followed by a recovered unlink, removal of a redundant loose
+object or old reftable, or a close of an unused lock is not a failed
+publication. `incomplete reported success`, `left lock`, and `left
+initializing marker` are independent checks. A retry that finds the intended
+result already present is distinct from a live journal requiring abort.
+
+Branch checkout reconstructs non-racy, stat-proven raw inputs from the old
+index only after removing verified outputs. Inputs with conversion or special
+flags or modes retain their inode backups. Restoration uses the observed
+parent and exclusive creation; if a peer owns the name, the error names the
+path instead of overwriting it.
 
 On Linux the hosted quick replay uses `--cuts 1 --samples 1`: both backends,
 both policies, starts/returns and barrier-adjacent cuts, with deterministic

@@ -402,7 +402,6 @@ class Repo:
         else:
             init = 'init -q -b main --ref-format=' + ('reftable' if table else 'files')
             self.git(init + (' --object-format=' + algorithm if algorithm else ''))
-            self.git('config core.ignorecase false')
             self.a = self.commit('one')
             self.b = self.commit('two')
         self.refusal = None

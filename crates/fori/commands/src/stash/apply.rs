@@ -322,7 +322,22 @@ pub(super) fn run<H: HashKind>(
     }
     if remove {
         let (n, cut) = position.ok_or_else(|| Error::invalid("missing stash position"))?;
-        if let Err(error) = store.prune_log_update(name, cut, true) {
+        // Retrying the apply could overwrite edits or select the next stash.
+        // Only repeat the drop, and only against the exact pre-drop image.
+        let retry = (verb == b"pop")
+            .then(|| Some(cut.clone().with_witness(store.reflog(name).ok()?, store.read(name).ok()?)))
+            .flatten();
+        let dropped = store.prune_log_update(name, cut, true).or_else(|error| {
+            if !error.is_ref_published()
+                && matches!(error.reason(), fori_core::Reason::Io { .. })
+                && let Some(retry) = retry
+                && store.prune_log_update(name, retry, true).is_ok()
+            {
+                return Ok(());
+            }
+            Err(error)
+        });
+        if let Err(error) = dropped {
             // Compaction can fail after deletion. Another positional drop would select a different entry.
             if let Ok(log) = store.reflog(name)
                 && log.entries().rev().nth(n).is_some_and(|entry| entry.new == id)
@@ -355,17 +370,31 @@ pub(super) fn run<H: HashKind>(
 // deleted paths) with invalidated stat information for changed contents.
 pub(crate) fn unstage<H: HashKind>(ctx: &Context<'_>, store: &Store<'_, H>, tree: Id<H>) -> Result<()> {
     let lock = LockedIndex::<H>::take(ctx)?;
-    let base = lock.base();
-    let saved = Leaves::explicit(&store.materialize(ctx)?, Some(tree), &base.index)?;
-    let mut updates = Updates::for_image(base);
-    let mut cursor = base.index.cursor();
-    let mut n = 0;
-    while let Some((path, item)) = saved.get(n)? {
-        n = n.saturating_add(1);
-        if cursor.get(path, 0)?.is_some_and(|entry| entry.id == item.id && entry.mode == item.mode) {
-            continue;
+    let index = &ctx.repo.layout.index_file;
+    let original = lock.base().metadata.as_ref().map(crate::prune_packed::Stamp::from_metadata);
+    let write = |lock: LockedIndex<H>| {
+        let base = lock.base();
+        let saved = Leaves::explicit(&store.materialize(ctx)?, Some(tree), &base.index)?;
+        let mut updates = Updates::for_image(base);
+        let mut cursor = base.index.cursor();
+        let mut n = 0;
+        while let Some((path, item)) = saved.get(n)? {
+            n = n.saturating_add(1);
+            if cursor.get(path, 0)?.is_some_and(|entry| entry.id == item.id && entry.mode == item.mode) {
+                continue;
+            }
+            updates.push(path, Action::Stage(0, item.id, item.mode, Default::default(), Default::default()));
         }
-        updates.push(path, Action::Stage(0, item.id, item.mode, Default::default(), Default::default()));
+        lock.check(ctx, updates)?.publish(ctx)
+    };
+    let result = write(lock);
+    if result.as_ref().is_err_and(|e| {
+        matches!(e.reason(), fori_core::Reason::Io { path, .. }
+        if path == index || path == &index.with_added_extension("lock"))
+    }) && let Ok(lock) = LockedIndex::<H>::take(ctx)
+        && lock.base().metadata.as_ref().map(crate::prune_packed::Stamp::from_metadata) == original
+    {
+        return write(lock);
     }
-    lock.check(ctx, updates)?.publish(ctx)
+    result
 }

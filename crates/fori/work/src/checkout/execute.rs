@@ -9,13 +9,16 @@ use rustix::{
     fs::{self, AtFlags, Mode, OFlags},
     io::Errno,
 };
-use std::{fs::File, io::Write, os::unix::fs::MetadataExt, path::Path};
+use std::{fs::File, io::Write, os::unix::fs::MetadataExt, path::Path, sync::OnceLock};
+
+type Retired = OnceLock<super::preimages::Identity>;
 
 /// The only pathname opened relative to the process is the worktree itself.
 /// A component replaced by a link can never redirect a later unlink or create.
 pub struct Worktree {
     root: OwnedFd,
     preimages: Option<super::preimages::Preimages>,
+    clean_replacements: Vec<Retired>,
     directory_aliases: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     cwd: fs::Stat,
     symlinks: bool,
@@ -291,6 +294,7 @@ impl Worktree {
         Ok(Self {
             root,
             preimages: None,
+            clean_replacements: Vec::new(),
             directory_aliases: Default::default(),
             cwd,
             symlinks: config.boolean("core.symlinks", true)?,
@@ -599,14 +603,73 @@ impl Worktree {
         proven: &[Option<Id<H>>],
     ) {
         let proved = proven.iter().map(Option::is_some);
-        self.preimages = Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, proved, false));
+        self.preimages =
+            Some(super::preimages::Preimages::new(Some((dir, location.to_owned())), plan, proved, &[], false));
     }
 
     /// Local edits need not exist in any blob. Never fall back to unlinking
     /// their only copy when a private move fails.
     pub fn save_local_inputs<H: HashKind>(&mut self, dir: File, location: &Path, plan: &Plan<'_, H>, keep: &[bool]) {
-        self.preimages =
-            Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, keep.iter().copied(), true));
+        self.save_checkout_inputs(Some((dir, location.to_owned())), plan, keep, &[]);
+    }
+
+    pub fn save_checkout_inputs<H: HashKind>(
+        &mut self,
+        staging: Option<(File, std::path::PathBuf)>,
+        plan: &Plan<'_, H>,
+        keep: &[bool],
+        blobs: &[bool],
+    ) {
+        self.preimages = Some(super::preimages::Preimages::new(staging, plan, keep.iter().copied(), blobs, true));
+    }
+
+    /// Same-name replacements need no slot lookup or directory recreation.
+    pub fn track_clean_replacements(&mut self, count: usize) {
+        self.clean_replacements = (0..count).map(|_| OnceLock::new()).collect();
+    }
+
+    pub fn restore_retired_blob(
+        &self,
+        slot: usize,
+        name: RepoPath<'_>,
+        load: impl FnOnce() -> Result<(u32, Vec<u8>)>,
+    ) -> Result<()> {
+        let name = name.as_bytes();
+        let parent = self.clean_replacements.get(slot).and_then(OnceLock::get);
+        let saved = self.preimages.as_ref();
+        if parent.is_none() {
+            match saved.and_then(|saved| saved.retired_blob(name)) {
+                None => return Ok(()),
+                Some(false) => return Err(Error::invalid("checkout output could not be safely removed")),
+                Some(true) => (),
+            }
+        }
+        let (mode, data) = load()?;
+        let mut result = Ok(());
+        let mut write = |dir: BorrowedFd<'_>, leaf: &[u8]| {
+            if mode == 0o120000 && self.symlinks {
+                fs::symlinkat(data.as_slice(), dir, leaf)?;
+            } else {
+                result = self.regular_at(name, mode, &data, dir, leaf).map(drop);
+            }
+            Ok(())
+        };
+        let restored = if let Some(&parent) = parent {
+            self.at(name, |dir, leaf| {
+                if super::preimages::identity(&fs::fstat(dir)?) != parent {
+                    return Err(Errno::AGAIN);
+                }
+                write(dir, leaf)
+            })
+        } else {
+            saved.ok_or_else(|| Error::invalid("missing checkout preimage"))?.restore_missing(
+                self.root.as_fd(),
+                name,
+                write,
+            )
+        };
+        restored.map_err(|e| Error::io("restore checkout path", path(name), e.into()))?;
+        result
     }
 
     /// Match an output to its proven displaced input without folding unrelated names.
@@ -636,7 +699,10 @@ impl Worktree {
                 }
             }
             for name in saved.unopened() {
-                if let Err(e) = saved.restore_missing(self.root.as_fd(), name) {
+                if let Err(e) = saved.restore_missing(self.root.as_fd(), name, |dir, leaf| {
+                    saved.restore(name, dir, leaf);
+                    Ok(())
+                }) {
                     eprintln!("error: cannot restore '{}': {e}", String::from_utf8_lossy(name));
                 }
             }
@@ -681,6 +747,7 @@ impl Worktree {
 
     /// A failed merge rollback may discard a preimage only with a still-readable blob.
     pub fn release_merge_inputs(&mut self, published: bool, backed: impl FnMut(usize) -> bool) -> Result<()> {
+        self.clean_replacements.clear();
         self.preimages.take().map_or(Ok(()), |saved| saved.release(published, backed))
     }
 
@@ -794,8 +861,22 @@ impl Worktree {
         parent_id: &mut Option<super::preimages::Identity>,
         expected: Option<crate::FileStat>,
         removed_links: u64,
+        record: Option<&Retired>,
     ) -> Result<bool> {
         let result = self.sibling(name, parent).and_then(|(dir, leaf)| {
+            if let Some(record) = record {
+                let parent = match *parent_id {
+                    Some(id) => id,
+                    None => *parent_id.insert(super::preimages::identity(&fs::fstat(dir)?)),
+                };
+                let current = crate::FileStat::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?);
+                if expected != Some(current) {
+                    return Ok(false);
+                }
+                fs::unlinkat(dir, leaf, AtFlags::empty())?;
+                record.set(parent).map_err(|_| Errno::EXIST)?;
+                return Ok(true);
+            }
             if let Some(mut before) = expected {
                 let input = super::preimages::Input::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?);
                 let current = input.metadata;
@@ -1042,9 +1123,13 @@ impl Worktree {
         data: &[u8],
         parent: &mut Option<(&'a [u8], OwnedFd)>,
     ) -> Result<StatData> {
+        let (dir, leaf) = self.sibling(name, parent).map_err(|e| Error::io("create file", path(name), e.into()))?;
+        self.regular_at(name, mode, data, dir, leaf)
+    }
+
+    fn regular_at(&self, name: &[u8], mode: u32, data: &[u8], dir: BorrowedFd<'_>, leaf: &[u8]) -> Result<StatData> {
         let perms = Mode::from_raw_mode(if mode == 0o100755 { 0o777 } else { 0o666 });
         let create = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        let (dir, leaf) = self.sibling(name, parent).map_err(|e| Error::io("create file", path(name), e.into()))?;
         let fd = fs::openat(dir, leaf, create, perms).map_err(|e| Error::io("create file", path(name), e.into()))?;
         if let Some(saved) = &self.preimages {
             saved.opened(name);
@@ -1285,15 +1370,35 @@ impl Worktree {
         plan: &Plan<'_, H>,
         page_size: usize,
         failed: impl FnOnce(&[StatData]),
-        mut load: impl FnMut(&WriteSet<'_, H>, BatchWriter<'_, H>) -> Result<Written>,
+        load: impl FnMut(&WriteSet<'_, H>, BatchWriter<'_, H>) -> Result<Written>,
     ) -> Result<Vec<StatData>> {
+        let mut stats = vec![StatData::default(); plan.files.len()];
+        let mut cleanup =
+            !self.clean_replacements.is_empty() || self.preimages.as_ref().is_some_and(|saved| saved.local);
+        self.execute_into(plan, page_size, load, &mut stats, &mut cleanup).inspect_err(|_| {
+            if cleanup {
+                failed(&stats);
+            }
+        })?;
+        Ok(stats)
+    }
+
+    fn execute_into<H: HashKind>(
+        &self,
+        plan: &Plan<'_, H>,
+        page_size: usize,
+        mut load: impl FnMut(&WriteSet<'_, H>, BatchWriter<'_, H>) -> Result<Written>,
+        stats: &mut [StatData],
+        cleanup: &mut bool,
+    ) -> Result<()> {
         if plan.files.iter().any(|(_, item)| !matches!(item.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000)) {
             return Err(Error::unsupported("checkout file mode"));
         }
-        let mut stats = vec![StatData::default(); plan.files.len()];
         fori_core::check_interrupt();
         // Editors do not take the index lock. Recheck the whole set before the first unlink.
-        if !plan.expected.is_empty() && plan.expected.len() != plan.removals.len() {
+        if !plan.expected.is_empty() && plan.expected.len() != plan.removals.len()
+            || !self.clean_replacements.is_empty() && self.clean_replacements.len() != plan.removals.len()
+        {
             return Err(Error::invalid("checkout removal count changed"));
         }
         let changed = |name: RepoPath<'_>| {
@@ -1311,6 +1416,7 @@ impl Worktree {
         }
         drop(probe);
         let mut expected = plan.expected.iter().copied();
+        let mut retired = self.clean_replacements.iter();
         let mut removed_links = std::collections::HashMap::new();
         // Keep the original parent when a sibling will be written beneath it.
         // Recovery cannot treat a newly created directory as the retired input's parent.
@@ -1339,6 +1445,7 @@ impl Worktree {
                     &mut parent_id,
                     observed,
                     links.as_deref().copied().unwrap_or(0),
+                    retired.next(),
                 )? {
                     if let Some(n) = links {
                         *n += 1;
@@ -1455,25 +1562,21 @@ impl Worktree {
             }
         }
         if failures.is_empty()
-            && let Err(error) = self.verify_replacements(plan, &stats)
+            && let Err(error) = self.verify_replacements(plan, stats)
         {
             failures.push(error);
         }
         // A peer can fill a retired path before exclusive create. Recover
         // the other proven outputs even when no write or close was attempted there.
-        if !failures.is_empty() && self.preimages.as_ref().is_some_and(|saved| saved.local)
-            || failures.iter().any(|error| {
-                matches!(error.reason(), fori_core::Reason::Io { action: "write file" | "close file", .. })
-            })
-        {
-            failed(&stats);
-        }
+        *cleanup |= failures
+            .iter()
+            .any(|error| matches!(error.reason(), fori_core::Reason::Io { action: "write file" | "close file", .. }));
         let mut failures = failures.into_iter();
         let first = failures.next();
         for error in failures {
             eprintln!("error: {error}");
         }
-        first.map_or(Ok(stats), Err)
+        first.map_or(Ok(()), Err)
     }
 }
 
@@ -1501,7 +1604,7 @@ fn removals_keep_the_startup_directory_and_changed_files() -> std::result::Resul
     std::fs::write(root.join("file"), b"planned")?;
     let planned = tree.stat(RepoPath::new(b"file")?)?.ok_or_else(missing)?;
     std::fs::write(root.join("file"), b"editor change")?;
-    assert!(!tree.remove_cached(b"file", &mut None, &mut None, Some(planned), 0)?);
+    assert!(!tree.remove_cached(b"file", &mut None, &mut None, Some(planned), 0, None)?);
     assert_eq!(std::fs::read(root.join("file"))?, b"editor change");
     let file = root.join("file");
     let written = fori_index::StatData::from(&std::fs::metadata(&file)?);

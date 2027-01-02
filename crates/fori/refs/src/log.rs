@@ -4,7 +4,7 @@ use std::{fs, io::Write, marker::PhantomData};
 
 /// An append changes the reverse index, but neither the ordinal nor the
 /// original bytes. Only a reader of the log can construct this evidence.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SelectedEntry<H: HashKind> {
     ordinal: usize,
     line: Vec<u8>,
@@ -21,14 +21,14 @@ impl<H: HashKind> SelectedEntry<H> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum WitnessTarget<H: HashKind> {
     LogOnly,
     Exact(Option<Target<H>>),
     Append(Id<H>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum LogCut<H: HashKind> {
     Entry(SelectedEntry<H>),
     Witnessed {

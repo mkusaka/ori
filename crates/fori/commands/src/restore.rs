@@ -79,7 +79,16 @@ pub(super) fn save_displaced<'a, H: HashKind>(
     plan: &Plan<'_, H>,
     displaced: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<()> {
-    // Displaced entries are moved, never read. Only linked inputs need a descriptor pin at release.
+    save_displaced_or_backed(ctx, work, plan, displaced, &[])
+}
+
+pub(super) fn save_displaced_or_backed<'a, H: HashKind>(
+    ctx: &Context<'_>,
+    work: &mut Worktree,
+    plan: &Plan<'_, H>,
+    displaced: impl IntoIterator<Item = &'a [u8]>,
+    blobs: &[bool],
+) -> Result<()> {
     if plan.expected.len() != plan.removals.len()
         || plan.expected.iter().any(|f| {
             f.is_none_or(|f| {
@@ -91,6 +100,10 @@ pub(super) fn save_displaced<'a, H: HashKind>(
     {
         return Err(Error::unsupported("unobserved or linked special file in checkout"));
     }
+    if plan.removals.len() == blobs.len() && blobs.iter().all(|&blob| blob) {
+        work.save_checkout_inputs(None, plan, &[], blobs);
+        return Ok(());
+    }
     let mut removed: std::collections::HashSet<_> = plan.removals.iter().map(|p| p.as_bytes()).collect();
     let keep: Vec<_> = plan.edits.iter().map(|(p, _)| removed.remove(p.as_bytes())).collect();
     for name in displaced {
@@ -101,7 +114,7 @@ pub(super) fn save_displaced<'a, H: HashKind>(
     }
     let dir = crate::effects::claim::Claimed::create(&ctx.repo.layout.git_dir)?;
     let pin = dir.directory_handle()?.try_clone().map_err(|e| Error::io("pin checkout inputs", dir.path(), e))?;
-    work.save_local_inputs(pin, dir.path(), plan, &keep);
+    work.save_checkout_inputs(Some((pin, dir.path().to_owned())), plan, &keep, blobs);
     dir.retain();
     Ok(())
 }

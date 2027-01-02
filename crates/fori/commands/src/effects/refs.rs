@@ -728,7 +728,8 @@ pub(super) fn cleanup_auto_merge_checked<H: HashKind>(
                 && proposal.hook.committed
                 && !error.is_ref_published()
                 && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
-                && matches!(error.reason(), fori_core::Reason::Io { action: "close", .. }) =>
+                && matches!(error.reason(), fori_core::Reason::Io { action: "close", .. })
+                && refs.read(edits[0].name)?.is_none() =>
         {
             eprintln!("warning: AUTO_MERGE was already absent: {error}");
             Ok(true)

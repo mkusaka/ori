@@ -221,15 +221,15 @@ pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn fresh_rebase_total(ctx: &Context<'_>, data: &[u8], check: impl FnOnce() -> Result<()>) -> Result<()> {
-    fresh_rebase_file(ctx, "rebase-merge/end", data, check).map(drop)
+    fresh_rebase_file(&ctx.repo.layout.git_dir, "rebase-merge/end", data, check).map(drop)
 }
 
 pub(crate) fn fresh_apply_mapping(ctx: &Context<'_>, check: impl FnOnce() -> Result<()>) -> Result<()> {
-    fresh_rebase_file(ctx, "rebase-apply/rewritten", b"", check).map(drop)
+    fresh_rebase_file(&ctx.repo.layout.git_dir, "rebase-apply/rewritten", b"", check).map(drop)
 }
 
 pub(crate) fn fresh_rebase_start(
-    ctx: &Context<'_>,
+    dir: &std::path::Path,
     name: &'static str,
     data: &[u8],
 ) -> Result<crate::prune_packed::Stamp> {
@@ -259,16 +259,15 @@ pub(crate) fn fresh_rebase_start(
     ) {
         return Err(Error::invalid("unexpected initial rebase file"));
     }
-    fresh_rebase_file(ctx, &format!("rebase-merge/{name}"), data, || Ok(()))
+    fresh_rebase_file(dir, name, data, || Ok(()))
 }
 
 fn fresh_rebase_file(
-    ctx: &Context<'_>,
+    dir: &std::path::Path,
     name: &str,
     data: &[u8],
     check: impl FnOnce() -> Result<()>,
 ) -> Result<crate::prune_packed::Stamp> {
-    let dir = &ctx.repo.layout.git_dir;
     let lock = draft(dir, name, data)?;
     let before = lock.path().symlink_metadata().map_err(|e| Error::io("inspect", lock.path(), e))?;
     check()?;
@@ -503,10 +502,9 @@ pub(crate) fn pending_merge<H: HashKind>(
     let mut budget = Budget::new(64 << 20);
     let originals =
         fields.iter().map(|(name, _)| Marker::capture(dir.join(name), &mut budget)).collect::<Result<Vec<_>>>()?;
-    let mut drafts = Vec::new();
-    for (name, data) in fields {
-        drafts.push(draft(dir, name, data)?);
-    }
+    let index = &ctx.repo.layout.index_file;
+    let head = crate::revision::head::<H>(&ctx.repo.layout).ok();
+    let stamp = Stamp::get(index).ok();
     let check = |i: usize, lock: &fori_core::ClosedLock| -> Result<std::fs::Metadata> {
         let (name, data) = fields[i];
         let (actual, meta) = Budget::new(data.len()).regular_file(lock.path())?;
@@ -518,33 +516,58 @@ pub(crate) fn pending_merge<H: HashKind>(
         }
         Ok(meta)
     };
-    // Each rename releases one reservation. Do not complete a different merge after a peer intervenes.
-    let mut installed = Vec::new();
-    let mut pending = drafts.into_iter();
-    while let Some(lock) = pending.next() {
-        for (i, meta) in installed.iter().enumerate() {
-            let (name, data) = fields[i];
-            let path = dir.join(name);
-            let (actual, now) = Budget::new(data.len()).regular_file(&path)?;
-            if actual != data
-                || !Stamp::from_metadata(&now).published_from(meta)
-                || !Stamp::from_metadata(&now).matches(&path)
-            {
-                return Err(Error::invalid(format!("{name} changed during merge publication")));
+    let publish = |verify: &dyn Fn() -> Result<()>| -> Result<()> {
+        let drafts = fields.iter().map(|(name, data)| draft(dir, name, data)).collect::<Result<Vec<_>>>()?;
+        // Each rename releases one reservation. Do not complete a different merge after a peer intervenes.
+        let mut installed = Vec::new();
+        let mut pending = drafts.into_iter();
+        while let Some(lock) = pending.next() {
+            for (i, meta) in installed.iter().enumerate() {
+                let (name, data) = fields[i];
+                let path = dir.join(name);
+                let (actual, now) = Budget::new(data.len()).regular_file(&path)?;
+                if actual != data
+                    || !Stamp::from_metadata(&now).published_from(meta)
+                    || !Stamp::from_metadata(&now).matches(&path)
+                {
+                    return Err(Error::invalid(format!("{name} changed during merge publication")));
+                }
+            }
+            let i = installed.len();
+            for (j, next) in pending.as_slice().iter().enumerate() {
+                check(i + j + 1, next)?;
+            }
+            installed.push(check(i, &lock)?);
+            verify()?;
+            if originals[i].absent() {
+                lock.commit_new()?;
+            } else {
+                lock.commit()?;
             }
         }
-        let i = installed.len();
-        for (j, next) in pending.as_slice().iter().enumerate() {
-            check(i + j + 1, next)?;
-        }
-        installed.push(check(i, &lock)?);
-        if originals[i].absent() {
-            lock.commit_new()?;
-        } else {
-            lock.commit()?;
+        Ok(())
+    };
+    let result = publish(&|| Ok(()));
+    if result.as_ref().is_err_and(|e| matches!(e.reason(), fori_core::Reason::Io { .. }))
+        && originals[0].absent()
+        && originals.iter().all(|entry| entry.unchanged().is_ok_and(|unchanged| unchanged))
+        && let (Some(head), Some(stamp)) = (head, stamp)
+        && let Ok(_lock) = super::index::LockedIndex::<H>::take(ctx)
+    {
+        // The merged checkout is already visible. Preserve the original error,
+        // but give --abort a journal if the same checkout still owns the state.
+        let verify = || {
+            let current = crate::revision::head::<H>(&ctx.repo.layout)?;
+            if (current.name.as_slice(), current.id) != (head.name.as_slice(), head.id) || Stamp::get(index)? != stamp {
+                return Err(Error::invalid("checkout changed during merge recovery"));
+            }
+            Ok(())
+        };
+        if publish(&verify).is_ok() {
+            eprintln!("hint: Merge state was saved; run 'git merge --abort' before retrying.");
         }
     }
-    Ok(())
+    result
 }
 
 /// Even an absent AUTO_MERGE has a reference-transaction hook boundary.
