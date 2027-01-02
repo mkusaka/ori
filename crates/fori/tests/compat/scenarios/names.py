@@ -5156,6 +5156,37 @@ def repairs(r):
     yield step('show-ref')
 
 
+def symbolic_repair(r):
+    seed(r)
+    r.setup('symbolic-ref', 'refs/heads/self', 'refs/heads/self')
+    yield step('symbolic-ref', 'refs/heads/self', 'refs/heads/main')
+    yield step('symbolic-ref', 'refs/heads/self')
+
+
+def rename_onto_unborn(r):
+    seed(r)
+    r.setup('branch', 'other')
+    r.setup('update-ref', '-d', 'refs/heads/main')
+    yield step('branch', '-M', 'other', 'main')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('reflog', 'show', '--format=%H %gs', 'HEAD')
+    assert b'Branch: renamed' not in r.setup('reflog', 'show', '--format=%gs', 'HEAD')
+
+
+def forced_symbolic_destination(r):
+    seed(r)
+    r.setup('branch', 'source')
+    r.setup('commit', '--allow-empty', '-qm', 'main advances')
+    main = r.setup('rev-parse', 'main')
+    source = r.setup('rev-parse', 'source')
+    r.setup('symbolic-ref', 'refs/heads/copied', 'refs/heads/main')
+    r.setup('symbolic-ref', 'refs/heads/renamed', 'refs/heads/main')
+    yield step('branch', '-C', 'source', 'copied')
+    yield step('branch', '-M', 'source', 'renamed')
+    assert r.setup('rev-parse', 'main') == main
+    assert r.setup('rev-parse', 'copied') == r.setup('rev-parse', 'renamed') == source
+
+
 def packed_header(r):
     seed(r)
     r.setup('branch', 'extra')
@@ -5300,6 +5331,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.log-only': log_only, 'names.refs-changes': refs_changes, 'names.startup-queries': startup_queries, 'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.rewrite-notes': rewrite_notes, 'names.edit-notes': edit_notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
+         'names.symbolic-repair': symbolic_repair, 'names.rename-onto-unborn': rename_onto_unborn,
+         'names.forced-symbolic-destination': forced_symbolic_destination,
          'names.head-branch': head_branch,
          'names.head-merged': lambda r: head_branch(r, True),
          'names.head-owner': head_branch_owner,

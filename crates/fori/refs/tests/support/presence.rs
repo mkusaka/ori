@@ -273,7 +273,7 @@ fn raw_presence_survives_packing_and_keeps_dangling_aliases() -> Result<(), Box<
     fs::write(root.join("refs/heads/alias"), b"ref: refs/heads/missing\n")?;
     fs::write(root.join("refs/heads/x"), format!("{}\n", "ab".repeat(20)))?;
     let present = store.presence(&names, || {
-        let old = store.packed()?;
+        let old = store.packed_view()?;
         store.pack_refs(|_| Ok(None))?;
         Ok(old)
     })?;

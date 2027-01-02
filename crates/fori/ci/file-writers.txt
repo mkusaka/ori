@@ -129,6 +129,7 @@ odb/src/write/tests.rs .set_modified*3 TempFile::new*7 fs::create_dir*9 fs::remo
 refs/src/files/batch.rs fs::create_dir fs::create_dir_all fs::remove_dir_all fs::remove_file fs::write*2
 refs/src/log.rs .commit_or_rollback Lock::take*3 fs::remove_file
 refs/src/pack.rs .persist TempFile::create file.write_all*5 fs::remove_file
+refs/src/packed/tests.rs TempFile::new writeln!*3
 refs/src/publish.rs .append*2 .commit_or_rollback*3 .create_new .set_len .set_permissions*2 .write*2 Lock::take*3 TempFile::create TempFile::new*2 file.write file.write_all*2 fs::create_dir*2 fs::create_dir_all fs::hard_link*5 fs::remove_dir*5 fs::remove_file*7 fs::rename fs::symlink*2 fs::write*3 lock.write_all writeln!
 refs/src/table/compact.rs Lock::take fs::remove_file
 refs/src/table/decode/seek/pin.rs .release_private .write_all_at TempFile::new

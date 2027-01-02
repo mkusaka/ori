@@ -17,6 +17,9 @@ pub struct PackedRef<'a, H: HashKind> {
 
 pub struct PackedRefs<'a, H: HashKind>(Vec<PackedRef<'a, H>>);
 
+mod window;
+pub(crate) use window::View;
+
 #[cfg(test)]
 mod tests;
 
@@ -172,8 +175,8 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
         Self::select(input, common, |_| true)
     }
 
-    /// Point queries on sorted images retain only the requested row. Still
-    /// validate every record, ordering and peel before returning the answer.
+    /// The eager parser used to cross-check the windowed reader in tests.
+    #[cfg(test)]
     pub(crate) fn lookup(
         input: &'a [u8],
         common: &std::path::Path,

@@ -564,9 +564,11 @@ impl<H: HashKind> View<'_, H> {
                 // Deleting or reasserting a self-link needs only the immediate target.
                 Err(_)
                     if edit.follow == Follow::NoDeref
+                        && !matches!(edit.expected, Expected::Id(_))
                         && (edit.change == Change::Delete
-                            || matches!(edit.change, Change::Symbolic(dest) if dest.as_bytes() == original))
-                        && !matches!(edit.expected, Expected::Id(_)) =>
+                            || matches!(edit.change, Change::Symbolic(dest)
+                                if dest.as_bytes() == original
+                                    || matches!(self.stack(original).read(original)?, Some(Target::Symbolic(old)) if old == original))) =>
                 {
                     (Vec::new(), original.to_vec(), None)
                 }
@@ -939,6 +941,13 @@ impl<H: HashKind> Reftable<H> {
             _ => None,
         };
         let (mut delta, lines) = view.plan(&mut tx, min, self.settings, moving, None)?;
+        // Branch relocation only logs the source deletion to HEAD. Installing
+        // the destination (including an unborn checked-out branch) is not a HEAD update.
+        if mode == crate::Relocation::Branch
+            && !matches!(snapshot.refs.get(b"HEAD".as_slice()), Some((_, Target::Symbolic(head))) if moving == Some(head))
+        {
+            delta.logs.remove(&(b"HEAD".to_vec(), Reverse(min)));
+        }
         let mut max = min;
         let mut next = min;
         for [source, dest] in pairs {

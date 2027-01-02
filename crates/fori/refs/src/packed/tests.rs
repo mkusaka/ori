@@ -4,6 +4,41 @@ use std::path::Path;
 
 type Test = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn sorted_windows_seek_rows_with_and_without_peels() -> Test {
+    fn check<H: HashKind>() -> Test {
+        use super::{DECODED, View};
+        use std::io::Write;
+        let path = std::env::temp_dir();
+        let mut file = fori_core::TempFile::new(&path, fori_core::FileMode::Private)?;
+        let id = Id::<H>::parse("ab".repeat(H::LEN).as_bytes())?;
+        let peeled = Id::<H>::parse("cd".repeat(H::LEN).as_bytes())?;
+        let name = |i: usize| format!("refs/tags/r{i:04}/{}", "a".repeat(i % 131 + 1));
+        writeln!(file, "# pack-refs with: fully-peeled sorted")?;
+        for i in 0..2400 {
+            writeln!(file, "{id} {}", name(i))?;
+            if i % 3 == 0 {
+                writeln!(file, "^{peeled}")?;
+            }
+        }
+        let mut view = View::open(file.path(), &path)?;
+        for i in [0, 1, 71, 137, 255, 666, 1497, 2016, 2399] {
+            DECODED.set(0);
+            let key = name(i);
+            let expected = if i % 3 == 0 { Peel::Peeled(peeled) } else { Peel::NotTag };
+            assert_eq!(view.lookup(RefName::new(key.as_bytes())?)?, Some((id, expected)));
+            assert!(DECODED.get() < 50, "the point query decoded the whole file");
+            let next = view.first::<H>(b"refs/tags/", Some(key.as_bytes()))?.map(|(n, _, _)| n);
+            assert_eq!(next, (i < 2399).then(|| name(i + 1).into_bytes()));
+        }
+        assert_eq!(view.lookup::<H>(RefName::new(b"refs/tags/r2400")?)?, None);
+        assert_eq!(view.first::<H>(b"refs/heads/", None)?, None);
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
 fn check_records<H: HashKind>() -> Test {
     let hex = "Ab".repeat(H::LEN);
     let target = "dC".repeat(H::LEN);

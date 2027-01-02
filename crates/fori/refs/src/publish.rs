@@ -1,6 +1,5 @@
 use crate::{
-    Change, Edit, Expected, Files, Follow, LogPolicy, PackedRefs, Phase, RefName, RefStore, Target, Transaction,
-    TransactionHook,
+    Change, Edit, Expected, Files, Follow, LogPolicy, Phase, RefName, RefStore, Target, Transaction, TransactionHook,
     pack::{PackedGuard, Rewrite},
     transaction::{hook_line, log_record, notify},
 };
@@ -1623,10 +1622,13 @@ impl<H: HashKind> Files<H> {
             if let Some(child) = children.keys().find(|name| name.as_slice() != source.name.as_bytes()) {
                 return Err(conflict(dest.name.as_bytes(), child, None));
             }
-            if let Some(child) =
-                PackedRefs::<H>::parse(&self.packed()?)?.scan(&prefix).find(|entry| entry.name != source.name)
-            {
-                return Err(conflict(dest.name.as_bytes(), child.name.as_bytes(), None));
+            let mut packed = self.packed_view()?;
+            let mut first = packed.first::<H>(&prefix, None)?;
+            if first.as_ref().is_some_and(|(name, _, _)| name == source.name.as_bytes()) {
+                first = packed.first::<H>(&prefix, Some(source.name.as_bytes()))?;
+            }
+            if let Some((child, _, _)) = first {
+                return Err(conflict(dest.name.as_bytes(), &child, None));
             }
             if self.read(dest.name)?.is_some() {
                 return Err(Error::invalid("reference has unexpected old value"));
@@ -2115,7 +2117,8 @@ impl<H: HashKind> Files<H> {
                 record: if publish { record(&current) } else { None },
                 action,
             });
-            let implicit_head = !via_head && matches!(&head_target, Some(Target::Symbolic(s)) if s == &current);
+            let implicit_head =
+                slot < hook_count && !via_head && matches!(&head_target, Some(Target::Symbolic(s)) if s == &current);
             if implicit_head {
                 crate::transaction::check_implicit_head(tx.edits, &current)?;
                 let path = self.path(head, false)?;
@@ -2156,10 +2159,10 @@ impl<H: HashKind> Files<H> {
         }
         // Check packed names once after all loose locks.
         // A later child lock also occupies its parent's destination.
-        let data = (!candidates.is_empty()).then(|| self.packed()).transpose()?;
-        let packed = PackedRefs::<H>::parse(data.as_deref().unwrap_or_default())?;
+        let mut packed = (!candidates.is_empty()).then(|| self.packed_view()).transpose()?;
         for (slot, name, range, publish) in candidates {
-            let conflict = packed_conflict(&packed, &name)?
+            let view = packed.as_mut().ok_or_else(|| Error::invalid("missing packed reference view"))?;
+            let conflict = packed_conflict::<H>(view, &name)?
                 .or_else(|| pending_child(&missing, &name).map(|child| pending_conflict(&name, child)));
             let Some(error) = conflict else {
                 if publish {
@@ -2177,7 +2180,6 @@ impl<H: HashKind> Files<H> {
             }
         }
         drop(packed);
-        drop(data);
         if symbolic {
             prepared.symbolic_logs = Some(symbolic_logs(self.clone(), steps, tx.logs, tx.committer));
         }
@@ -2274,13 +2276,12 @@ impl<H: HashKind> Files<H> {
                 Ok(_) => return Err(Error::invalid("new reference destination changed during transaction")),
             }
         }
-        let data = self.packed()?;
-        let packed = PackedRefs::<H>::parse(&data)?;
+        let mut packed = self.packed_view()?;
         for bytes in names {
-            if packed.get(RefName::new(bytes)?).is_some() {
+            if packed.lookup::<H>(RefName::new(bytes)?)?.is_some() {
                 return Err(Error::invalid("new reference destination changed during transaction"));
             }
-            if let Some(error) = packed_conflict(&packed, bytes)? {
+            if let Some(error) = packed_conflict::<H>(&mut packed, bytes)? {
                 return Err(error);
             }
         }
@@ -2336,10 +2337,8 @@ impl<H: HashKind> Files<H> {
             prefix.push(b'/');
             let mut loose = BTreeMap::new();
             self.overlay(&prefix, false, &mut loose, &mut BTreeSet::new())?;
-            let data = self.packed()?;
-            let packed = PackedRefs::<H>::parse(&data)?;
-            let first = packed.scan(&prefix).next().map(|r| r.name.as_bytes());
-            if let Some(child) = first.into_iter().chain(loose.keys().next().map(Vec::as_slice)).min() {
+            let first = self.packed_view()?.first::<H>(&prefix, None)?.map(|(key, _, _)| key);
+            if let Some(child) = first.as_deref().into_iter().chain(loose.keys().next().map(Vec::as_slice)).min() {
                 return Ok(Some(conflict(bytes, child, Some(requested))));
             }
             let prior = pending_child(names, bytes);
@@ -2354,11 +2353,8 @@ impl<H: HashKind> Files<H> {
                 display.display()
             ))));
         }
-        if !deferred {
-            let data = self.packed()?;
-            if let Some(error) = packed_conflict(&PackedRefs::<H>::parse(&data)?, bytes)? {
-                return Ok(Some(error));
-            }
+        if !deferred && let Some(error) = packed_conflict::<H>(&mut self.packed_view()?, bytes)? {
+            return Ok(Some(error));
         }
         for i in memchr::memchr_iter(b'/', bytes) {
             let parent = &bytes[..i];
@@ -2382,15 +2378,15 @@ fn unresolved(requested: RefName<'_>, target: RefName<'_>, suffix: &str) -> Erro
     Error::invalid(format!("cannot lock ref '{requested}': unable to resolve reference '{target}'{suffix}"))
 }
 
-fn packed_conflict<H: HashKind>(packed: &PackedRefs<'_, H>, bytes: &[u8]) -> Result<Option<Error>> {
+fn packed_conflict<H: HashKind>(packed: &mut crate::packed::View, bytes: &[u8]) -> Result<Option<Error>> {
     let mut prefix = bytes.to_vec();
     prefix.push(b'/');
-    if let Some(child) = packed.scan(&prefix).next() {
-        return Ok(Some(conflict(bytes, child.name.as_bytes(), None)));
+    if let Some((child, _, _)) = packed.first::<H>(&prefix, None)? {
+        return Ok(Some(conflict(bytes, &child, None)));
     }
     for pos in memchr::memchr_iter(b'/', bytes) {
         let parent = &bytes[..pos];
-        if packed.get(RefName::for_deletion(parent)?).is_some() {
+        if packed.lookup::<H>(RefName::for_deletion(parent)?)?.is_some() {
             return Ok(Some(conflict(bytes, parent, None)));
         }
     }
@@ -2501,13 +2497,14 @@ impl<H: HashKind> Files<H> {
         let hook = &mut hook;
         let lines = lines.unwrap_or_default();
         let path = guard.path.clone();
-        let bytes = Self::packed_at(&path)?;
-        let packed = PackedRefs::<H>::parse(&bytes)?;
+        let mut packed = crate::packed::View::open(&path, &self.common)?;
         let mut needed = false;
         for n in deletes {
-            needed |= packed.get(RefName::for_deletion(n)?).is_some();
+            needed |= packed.lookup::<H>(RefName::for_deletion(n)?)?.is_some();
         }
+        let shadow = destination.map(|name| packed.lookup::<H>(name)).transpose()?.flatten().is_some();
         let replacement = if needed {
+            let bytes = packed.read_all::<H>()?;
             if let Err(err) = notify(hook, Phase::Preparing, &lines) {
                 let _ = notify(hook, Phase::Aborted, &lines);
                 return Err(err);
@@ -2549,7 +2546,6 @@ impl<H: HashKind> Files<H> {
             let _ = notify(hook, Phase::Aborted, &lines);
             None
         };
-        let shadow = destination.is_some_and(|name| packed.get(name).is_some());
         Ok(PackedDelete { guard, replacement, lines, shadow })
     }
 }

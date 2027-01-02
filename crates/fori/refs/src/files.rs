@@ -1,4 +1,4 @@
-use crate::{LockTimeout, PackedRefs, Peel, RefName, RefStore, Scope, Target};
+use crate::{LockTimeout, Peel, RefName, RefStore, Scope, Target};
 use fori_core::{Error, HashKind, Id, Result};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -300,6 +300,10 @@ pub(crate) fn packed_destination(common: &Path) -> Result<PathBuf> {
 }
 
 impl<H: HashKind> Files<H> {
+    pub(crate) fn packed_view(&self) -> Result<crate::packed::View> {
+        crate::packed::View::open(&packed_destination(&self.common)?, &self.common)
+    }
+
     pub(crate) fn packed(&self) -> Result<Vec<u8>> {
         Self::packed_at(&self.common.join("packed-refs"))
     }
@@ -551,16 +555,26 @@ impl<H: HashKind> RefStore<H> for Files<H> {
             self.walk_entries(prefix, true, true, |key, _| consider(key))?;
         }
         // Read packed refs last: concurrent packing installs before pruning loose refs.
-        let data = self.packed()?;
-        for row in PackedRefs::<H>::parse_in(&data, Some(&self.common))?.scan(prefix) {
-            if row.name.split_scope().0 == Scope::Shared {
-                consider(row.name.as_bytes());
+        let mut packed = self.packed_view()?;
+        for prefix in &prefixes {
+            if found.as_ref().is_some_and(|old| prefix >= old) {
+                break;
+            }
+            let mut skip = None;
+            while let Some((key, _, _)) = packed.first::<H>(prefix, skip.as_deref())? {
+                if !removed.contains(key.as_slice()) && RefName::new(&key)?.split_scope().0 == Scope::Shared {
+                    if found.as_ref().is_none_or(|old| &key < old) {
+                        found = Some(key);
+                    }
+                    break;
+                }
+                skip = Some(key);
             }
         }
         Ok(found)
     }
     fn present(&self, names: &[RefName<'_>]) -> Result<Vec<bool>> {
-        self.presence(names, || self.packed())
+        self.presence(names, || self.packed_view())
     }
     fn read_for_update(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         self.check_update_path(name)?;
@@ -568,9 +582,7 @@ impl<H: HashKind> RefStore<H> for Files<H> {
     }
 
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
-        self.read_with(name, || {
-            Ok(PackedRefs::lookup(&self.packed()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel)))
-        })
+        self.read_with(name, || Ok(self.packed_view()?.lookup(name)?.map(|(id, peel)| Target::Direct(id, peel))))
     }
 }
 
@@ -625,7 +637,7 @@ impl<H: HashKind> Files<H> {
             })?,
             None => {
                 let packed = if key == bytes && name.split_scope().0 == Scope::Shared {
-                    PackedRefs::<H>::lookup(&self.packed()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel))
+                    self.packed_view()?.lookup::<H>(name)?.map(|(id, peel)| Target::Direct(id, peel))
                 } else {
                     None
                 };

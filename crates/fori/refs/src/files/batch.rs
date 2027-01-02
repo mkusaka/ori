@@ -1,5 +1,5 @@
 use super::{Files, display::Image, loose};
-use crate::{Next, PackedRefs, Peel, Query, RefName, RefPage, Scope, Target};
+use crate::{Next, Peel, Query, RefName, RefPage, Scope, Target};
 use fori_core::{Error, HashKind, Id, Reason, Result};
 
 // No packed lookup until every loose candidate and symbolic chain has been
@@ -16,12 +16,8 @@ impl<H: HashKind> Pending<H> {
         self,
         key: &[u8],
         page: &mut RefPage<H>,
-        packed: Option<(&[u8], &crate::packed::PointIndex)>,
+        lookup: impl FnOnce(&[u8]) -> Result<Option<(Id<H>, Peel<H>)>>,
     ) -> Result<Next> {
-        let lookup = |name: &[u8]| -> Result<Option<_>> {
-            let Some((bytes, index)) = packed else { return Ok(None) };
-            Ok(index.lookup::<H>(bytes, RefName::new(name)?)?.map(|r| (r.id, r.peel)))
-        };
         match self {
             Self::Direct { id, peel, packed } => page.resolved(key, None, id, peel, packed),
             Self::Packed => match lookup(key)? {
@@ -59,31 +55,34 @@ impl<H: HashKind> Files<H> {
     pub(super) fn presence(
         &self,
         names: &[RefName<'_>],
-        packed_image: impl FnOnce() -> Result<Vec<u8>>,
+        packed_image: impl FnOnce() -> Result<crate::packed::View>,
     ) -> Result<Vec<bool>> {
         // As with resolved candidates, a concurrent pack may prune loose refs
         // only after publishing their replacements. Read the packed image last.
-        let mut missing = std::collections::HashSet::new();
+        let mut missing = false;
         let mut values = Vec::with_capacity(names.len());
         for &name in names {
             let raw = self.read_loose(name)?;
-            if raw.is_none() && name.split_scope().0 == Scope::Shared {
-                missing.insert(name);
-            }
+            missing |= raw.is_none() && name.split_scope().0 == Scope::Shared;
             values.push(raw);
         }
-        let data = (!missing.is_empty()).then(packed_image).transpose()?;
-        let packed =
-            PackedRefs::select(data.as_deref().unwrap_or_default(), Some(&self.common), |n| missing.contains(&n))?;
-        Ok(names
+        let mut packed = missing.then(packed_image).transpose()?;
+        names
             .iter()
             .zip(values)
             .map(|(&name, raw)| {
                 let lookup = raw.is_none();
-                let target = raw.or_else(|| packed.get(name).map(|r| Target::Direct(r.id, r.peel)));
-                crate::store::observed(name, target, lookup).is_some()
+                let target = if lookup
+                    && name.split_scope().0 == Scope::Shared
+                    && let Some(view) = &mut packed
+                {
+                    view.lookup(name)?.map(|(id, peel)| Target::Direct(id, peel))
+                } else {
+                    raw
+                };
+                Ok(crate::store::observed(name, target, lookup).is_some())
             })
-            .collect())
+            .collect()
     }
 
     fn pending(&self, raw: Option<Target<H>>) -> Result<Pending<H>> {
@@ -110,6 +109,10 @@ impl<H: HashKind> Files<H> {
         Ok(Pending::Unresolved)
     }
     pub(super) fn batch(&self, query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
+        if let Query::Candidates(names) = query {
+            page.clear(query);
+            return self.candidates(names, page, || self.packed_view(), |view, key| view.lookup(key));
+        }
         let mut image = Image::default();
         self.observe(query, page, |unresolved| self.load(&mut image, query, unresolved))
     }
@@ -129,7 +132,15 @@ impl<H: HashKind> Files<H> {
     ) -> Result<Next> {
         page.clear(query);
         match query {
-            Query::Candidates(names) => self.candidates(names, page, || packed_image(true)),
+            Query::Candidates(names) => self.candidates(
+                names,
+                page,
+                || packed_image(true),
+                |image, key| {
+                    let (bytes, index) = image.indexed::<H>(&self.common)?;
+                    Ok(index.lookup(bytes, key)?.map(|r| (r.id, r.peel)))
+                },
+            ),
             Query::Prefix { prefix, after } => self.scan(prefix, after, page, packed_image, |_| Ok(())),
         }
     }
@@ -196,7 +207,7 @@ impl<H: HashKind> Files<H> {
             if page.full() {
                 advance(page)?;
             }
-            row.emit(key, page, Some((bytes, index)))
+            row.emit(key, page, |name| Ok(index.lookup(bytes, RefName::new(name)?)?.map(|r| (r.id, r.peel))))
         };
         let direct = |r: crate::PackedRef<'_, H>| Pending::Direct { id: r.id, peel: r.peel, packed: true };
         for (span, target) in rows {
@@ -224,11 +235,12 @@ impl<H: HashKind> Files<H> {
         }
         Ok(Next::Done)
     }
-    fn candidates<B: std::ops::DerefMut<Target = Image>>(
+    fn candidates<B>(
         &self,
         names: &[RefName<'_>],
         page: &mut RefPage<H>,
         packed_image: impl FnOnce() -> Result<B>,
+        mut lookup: impl FnMut(&mut B, RefName<'_>) -> Result<Option<(Id<H>, Peel<H>)>>,
     ) -> Result<Next> {
         let mut rows = Vec::with_capacity(names.len());
         let mut need_packed = false;
@@ -243,9 +255,12 @@ impl<H: HashKind> Files<H> {
             rows.push(pending);
         }
         let mut image = need_packed.then(packed_image).transpose()?;
-        let packed = image.as_mut().map(|i| i.indexed::<H>(&self.common)).transpose()?;
         for (name, row) in names.iter().zip(rows) {
-            if row.emit(name.as_bytes(), page, packed)? == Next::More {
+            if row.emit(name.as_bytes(), page, |key| match image.as_mut() {
+                Some(packed) => lookup(packed, RefName::new(key)?),
+                None => Ok(None),
+            })? == Next::More
+            {
                 return Ok(Next::More);
             }
         }

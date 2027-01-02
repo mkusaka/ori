@@ -64,9 +64,9 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
     // Only identical operands bypass Git's existing-destination check, not aliases.
     let expected = match destination {
         None => Expected::Missing,
-        // A dangling symref does not occupy a branch name. Replace the link
-        // itself, conditional on its exact target, never its missing referent.
-        Some(Target::Symbolic(target)) if from == to || chain.as_ref().is_some_and(Reset::dangling) => {
+        // A forced relocation or a dangling destination replaces the link
+        // itself, conditional on its exact target, never its referent.
+        Some(Target::Symbolic(target)) if opts.force || from == to || chain.as_ref().is_some_and(Reset::dangling) => {
             Expected::Symbolic(RefName::new(target)?)
         }
         Some(_) if from != to && !opts.force => {
@@ -100,7 +100,8 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
         // An existing unborn checkout is allowed, but not one acquired while waiting.
         let occupant = used.get(&new)?;
         if from != to
-            && matches!(expected, Expected::Id(_) | Expected::Direct(_))
+            && destination.is_some()
+            && chain.as_ref().is_none_or(|reset| !reset.dangling())
             && let Some((path, _)) = &occupant
         {
             return Err(Error::invalid(format!(
