@@ -240,7 +240,7 @@ impl<H: HashKind> Boundary<H> {
         promised: impl FnMut(&Id<H>, ObjectKind) -> Result<bool>,
     ) -> Result<()> {
         let pending = tips.iter().map(|&id| (id, None, false)).collect();
-        self.walk_objects(store, pending, haves, HashSet::new(), promised)
+        self.walk_objects(store, pending, haves, HashSet::new(), Some(promised))
     }
     fn walk_objects(
         &self,
@@ -248,7 +248,7 @@ impl<H: HashKind> Boundary<H> {
         mut pending: Vec<(Id<H>, Option<ObjectKind>, bool)>,
         haves: &[Id<H>],
         negative_trees: HashSet<Id<H>>,
-        mut promised: impl FnMut(&Id<H>, ObjectKind) -> Result<bool>,
+        mut promised: Option<impl FnMut(&Id<H>, ObjectKind) -> Result<bool>>,
     ) -> Result<()> {
         let mut seen = HashSet::new();
         let mut reader = store.reader();
@@ -272,30 +272,42 @@ impl<H: HashKind> Boundary<H> {
             if haves.binary_search(&id).is_ok() || !seen.insert((id, expected)) {
                 continue;
             }
-            let start = detail.then(Instant::now);
-            let header = reader.stored_header(&id);
-            if let Some(start) = start {
-                headers += start.elapsed();
-            }
-            let (kind, _) = match header {
-                Err(err)
-                    if expected == Some(ObjectKind::Blob)
-                        && matches!(err.reason(), fori_core::Reason::Missing(_))
-                        && promised(&id, ObjectKind::Blob)? =>
+            let direct = expected.filter(|kind| promised.is_none() && *kind != ObjectKind::Blob);
+            let kind = if let Some(kind) = direct {
+                kind
+            } else {
+                let start = detail.then(Instant::now);
+                let header = reader.stored_header(&id);
+                if let Some(start) = start {
+                    headers += start.elapsed();
+                }
+                let (kind, _) = match header {
+                    Err(err)
+                        if expected == Some(ObjectKind::Blob)
+                            && matches!(err.reason(), fori_core::Reason::Missing(_))
+                            && let Some(promised) = promised.as_mut()
+                            && promised(&id, ObjectKind::Blob)? =>
+                    {
+                        continue;
+                    }
+                    other => other?,
+                };
+                if expected.is_some_and(|want| want != kind) {
+                    return Err(Error::corrupt(format!("unexpected object type for {id}")));
+                }
+                if matches!(kind, ObjectKind::Commit | ObjectKind::Tree)
+                    && let Some(promised) = promised.as_mut()
+                    && promised(&id, kind)?
                 {
                     continue;
                 }
-                other => other?,
+                kind
             };
-            if expected.is_some_and(|want| want != kind) {
-                return Err(Error::corrupt(format!("unexpected object type for {id}")));
-            }
-            if matches!(kind, ObjectKind::Commit | ObjectKind::Tree) && promised(&id, kind)? {
-                continue;
-            }
             if kind != ObjectKind::Blob {
                 let start = detail.then(Instant::now);
-                if reader.read(&id, &mut data)? != kind {
+                let actual =
+                    if direct.is_some() { reader.stored_body(&id, &mut data)? } else { reader.read(&id, &mut data)? };
+                if actual != kind {
                     return Err(Error::corrupt(format!("unexpected object type for {id}")));
                 }
                 if let Some(start) = start {
@@ -406,7 +418,7 @@ impl<H: HashKind> Boundary<H> {
         links: Option<Links<'_, H>>,
         tips: &[Id<H>],
         haves: &[Id<H>],
-        ordinary: bool,
+        (ordinary, existing_promises): (bool, bool),
         mut promised: impl FnMut(&Id<H>, ObjectKind) -> Result<bool>,
     ) -> Result<()> {
         // An older, unchanged shallow cut does not remove this edge. A
@@ -425,13 +437,13 @@ impl<H: HashKind> Boundary<H> {
         // On failure walk only the requested tips, as before.
         if let Some(roots) = links.and_then(|links| links.frontier) {
             let pending = roots.into_iter().map(|(id, kind)| (id, kind, false)).collect();
-            if self.walk_objects(store, pending, haves, negative, &mut promised).is_ok() {
+            if self.walk_objects(store, pending, haves, negative, existing_promises.then_some(&mut promised)).is_ok() {
                 return Ok(());
             }
             return self.verify_objects(store, tips, haves, promised);
         }
         let pending = tips.iter().map(|&id| (id, None, false)).collect();
-        self.walk_objects(store, pending, haves, negative, promised)
+        self.walk_objects(store, pending, haves, negative, existing_promises.then_some(promised))
     }
 }
 
@@ -583,9 +595,13 @@ impl<H: HashKind> Connectivity<H> for Links<'_, H> {
             pending.insert(*id);
             return Ok(());
         }
+        let edge = (*id, Some(expected));
+        if self.frontier.as_ref().is_some_and(|roots| roots.contains(&edge)) {
+            return Ok(());
+        }
         self.history.check(id, expected)?;
         if let Some(roots) = &mut self.frontier {
-            roots.insert((*id, Some(expected)));
+            roots.insert(edge);
         }
         Ok(())
     }

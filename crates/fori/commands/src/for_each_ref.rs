@@ -1112,6 +1112,14 @@ fn list<H: HashKind>(
         peel: Peel::NotTag,
         packed: false,
     });
+    // Without generations, testing every tag repaints the same ancestry.
+    // Defer a shared walk until the listing actually needs many checks.
+    let repeated_base = match tests.as_slice() {
+        [(mode @ (Test::Merged | Test::Unmerged), id)] if q.tags.is_some() => Some((*mode, *id)),
+        _ => None,
+    };
+    let mut attempts = 0;
+    let mut reachable = None;
     for reference in extra.iter().chain(&names) {
         let name = reference.name;
         if iterative {
@@ -1161,9 +1169,25 @@ fn list<H: HashKind>(
             }
             if let Some(history) = &mut reader.history
                 && !tests.is_empty()
-                && !matches_history(history, tip, tests, q.tags.is_some())?
             {
-                continue;
+                if let Some((mode, base)) = repeated_base {
+                    if attempts == 16 && history.graph().is_none() {
+                        // Keep the individual walk and its diagnostics if the cache cannot be built.
+                        reachable = history.ancestors(&[base], None).ok().map(|set| (mode, set));
+                    }
+                    attempts += 1;
+                }
+                let accepted = if let Some((mode, ancestors)) = &reachable
+                    && let Ok(pos) = history.position(tip)
+                    && history.get(pos).is_ok()
+                {
+                    ancestors.contains(&pos) != (*mode == Test::Unmerged)
+                } else {
+                    matches_history(history, tip, tests, q.tags.is_some())?
+                };
+                if !accepted {
+                    continue;
+                }
             }
         }
         rows.push(row);

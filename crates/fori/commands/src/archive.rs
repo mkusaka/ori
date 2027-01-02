@@ -216,6 +216,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) -> Result<ExitStatus> {
     // As in Git, an archive does not hash packed bodies again.
     let mut objects = ctx.display_objects::<H>()?;
+    // The archive already retains all selected bodies until preflight succeeds.
+    objects.limit_delta_cache(8 << 20);
     objects.reuse_display_bodies();
     let rev = revision::resolve::<H>(ctx, name).map_err(|error| {
         if revision::is_missing(&error) {
@@ -331,13 +333,22 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
         Kind::Zip => zip::encode(&entries, commit, time, opts.level)?,
         Kind::Tar => {
             let mut reader = objects.reader();
-            tar::encode_with(&entries, commit, time, opts.mask, |prefix, id, expected| {
-                reader.display(id, &mut ctx.out, |out, kind, size| {
-                    if kind != ObjectKind::Blob || size != expected {
-                        return Err(Error::corrupt("archive blob header changed"));
-                    }
-                    out.write_all(prefix).map_err(output_error)
-                })
+            let limit = if opts.output.is_none() && opts.filter.is_none() && !opts.verbose && !partial {
+                1 << 20
+            } else {
+                usize::MAX
+            };
+            tar::encode_with(&entries, commit, time, opts.mask, limit, |prefix, body| {
+                if let Some((id, expected)) = body {
+                    reader.display(id, &mut ctx.out, |out, kind, size| {
+                        if kind != ObjectKind::Blob || size != expected {
+                            return Err(Error::corrupt("archive blob header changed"));
+                        }
+                        out.write_all(prefix).map_err(output_error)
+                    })
+                } else {
+                    ctx.out.write_all(prefix).map_err(output_error)
+                }
             })?
         }
         Kind::Gzip => zip::gzip(&tar::encode(&entries, commit, time, opts.mask)?, opts.level)?,
@@ -618,6 +629,7 @@ fn collect<H: HashKind>(
         out.push(Entry { id: item.id, mode: item.mode, binary, stream_size, name, data });
     }
     // Results, conversion and errors keep the order of the tree.
+    drop(reader);
     let bodies = objects.read_all(&blobs)?;
     for ((id, (position, recipe, substitute)), (kind, mut data)) in blobs.into_iter().zip(recipes).zip(bodies) {
         match kind {
@@ -733,10 +745,12 @@ mod tests {
             });
             let mut bodies = bodies.into_iter();
             let mut actual = Vec::new();
-            let tail = tar::encode_with(&entries, None, 0, 2, |prefix, _, size| {
-                assert_eq!(size, len as u64);
+            let tail = tar::encode_with(&entries, None, 0, 2, 1024, |prefix, body| {
                 actual.extend_from_slice(prefix);
-                actual.extend(bodies.next().unwrap());
+                if let Some((_, size)) = body {
+                    assert_eq!(size, len as u64);
+                    actual.extend(bodies.next().unwrap());
+                }
                 Ok(())
             })?;
             actual.extend(tail);
@@ -756,8 +770,8 @@ mod tests {
             data: Vec::new(),
         };
         let mut called = false;
-        let result = tar::encode_with(&[entry], None, 0, 2, |prefix, _, size| {
-            assert_eq!(size, (1 << 36) + 1);
+        let result = tar::encode_with(&[entry], None, 0, 2, usize::MAX, |prefix, body| {
+            assert_eq!(body.unwrap().1, (1 << 36) + 1);
             called = true;
             assert_eq!(prefix.len(), 1536);
             assert!(prefix[512..].starts_with(b"20 size=68719476737\n"));

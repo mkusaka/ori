@@ -1169,13 +1169,25 @@ impl<H: HashKind> Reader<'_, H> {
     /// A received link needs a stored copy, not just a readable staging file.
     pub fn stored_header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
         let info = self.header(id)?;
+        self.require_stored(id)?;
+        Ok(info)
+    }
+
+    /// Read and verify a link-bearing body without a separate header lookup.
+    pub fn stored_body(&mut self, id: &Id<H>, into: &mut Vec<u8>) -> Result<ObjectKind> {
+        let kind = self.read_links(id, into)?;
+        self.require_stored(id)?;
+        Ok(kind)
+    }
+
+    fn require_stored(&self, id: &Id<H>) -> Result<()> {
         if self.catalog.as_ref().is_some_and(|snapshot| snapshot.has_temporary)
             && *id != self.store.empty_tree
             && !self.store.stored(id)?
         {
             return Err(fori_core::Reason::Missing(id.to_string()).into());
         }
-        Ok(info)
+        Ok(())
     }
 
     /// Classify a large single pack in physical order. Only stored blob

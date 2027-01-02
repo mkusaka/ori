@@ -929,7 +929,14 @@ fn receive<H: HashKind>(
         // Only our own keep protects the verified pack from concurrent retirement.
         let stops = if options.existing_promises || depth.is_some() { &[][..] } else { &haves[..] };
         let kept = matches!(&installed, Installation::InstalledPack(pack) if pack.kept);
-        let result = boundary.verify_frontier(store, kept.then_some(links), &wants, stops, mark_boundary, promised);
+        let result = boundary.verify_frontier(
+            store,
+            kept.then_some(links),
+            &wants,
+            stops,
+            (mark_boundary, options.existing_promises),
+            promised,
+        );
         if let Err(error) = result {
             if matches!(error.reason(), fori_core::Reason::Missing(_)) {
                 return Ok(Receipt::Incomplete(error));

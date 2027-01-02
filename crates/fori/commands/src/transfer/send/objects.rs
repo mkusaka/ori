@@ -42,14 +42,21 @@ pub(crate) fn objects<H: HashKind>(
     let history = &mut History::new(store, overrides);
     // Negotiation excludes the whole common closure, not just objects
     // visible in the changed directories of the boundary snapshot.
+    let complete = shallow.is_empty() && remote_shallow.is_empty();
     if !negotiated
         && !by_path
-        && let ([tip], [base]) = (tips, bases)
+        && !bases.is_empty()
+        && (complete || bases.len() == 1)
+        && let [tip] = tips
         && store.header(tip)?.0 == ObjectKind::Commit
-        && store.header(base)?.0 == ObjectKind::Commit
-        && let Some(plan) = linear(store, history, *tip, *base)?
     {
-        return Ok(plan);
+        match fast_forward(store, history, *tip, bases, complete) {
+            Ok(Some(plan)) => return Ok(plan),
+            Ok(None) => (),
+            // The full walk may prove that a missing local object is already remote.
+            Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => (),
+            Err(e) => return Err(e),
+        }
     }
     let mut seen = HashSet::new();
     // A receive-pack .have may name a locally present commit whose tree
@@ -105,33 +112,61 @@ pub(crate) fn objects<H: HashKind>(
     Ok(Objects { ids, bases, names })
 }
 
-// Each commit needs its own snapshot, not just the final diff. Compare to
-// the advertised tree, so only objects the peer already has can be omitted
-// or used as external delta bases. Merges and unrelated histories use the
-// general closure walker. Bound the speculative walk on a forced update.
-fn linear<H: HashKind>(
+// Compare every outgoing snapshot against an advertised base, not just the
+// final diff. Merges need the base's commit ancestry, but not its older trees.
+fn fast_forward<H: HashKind>(
     store: &ObjectStore<H>,
     history: &mut History<'_, H>,
     tip: Id<H>,
-    base: Id<H>,
+    bases: &[Id<H>],
+    complete: bool,
 ) -> Result<Option<Objects<H>>> {
-    let mut pos = history.position(tip)?;
-    let stop = history.position(base)?;
-    let boundary = history.get(stop)?.tree;
-    let mut plan = Objects::default();
-    let mut trees = Vec::new();
-    while pos != stop {
-        if plan.ids.len() == 1024 {
+    let start = history.position(tip)?;
+    let mut pos = start;
+    let mut snapshots = Vec::new();
+    let mut merge = false;
+    let base = loop {
+        let id = history.id(pos)?;
+        if bases.binary_search(&id).is_ok() {
+            if store.header(&id)?.0 != ObjectKind::Commit {
+                return Ok(None);
+            }
+            break id;
+        }
+        if snapshots.len() == 2048 {
             return Ok(None);
         }
-        plan.ids.push(history.id(pos)?);
-        let commit = history.get(pos)?;
-        let [parent] = commit.parents else {
-            return Ok(None);
-        };
-        trees.push((commit.tree, Some(boundary)));
-        pos = *parent;
+        let row = history.get(pos)?;
+        if row.parents.len() > 1 {
+            if !complete {
+                return Ok(None);
+            }
+            merge = true;
+        }
+        let Some(&parent) = row.parents.first() else { return Ok(None) };
+        snapshots.push((id, row.tree));
+        pos = parent;
+    };
+    let boundary = history.get(pos)?.tree;
+    if merge {
+        let mut excluded = history.ancestors(&[base], None)?;
+        let mut pending = vec![start];
+        snapshots.clear();
+        while let Some(pos) = pending.pop() {
+            if !excluded.insert(pos) {
+                continue;
+            }
+            if snapshots.len() == 8192 {
+                return Ok(None);
+            }
+            let id = history.id(pos)?;
+            let row = history.get(pos)?;
+            snapshots.push((id, row.tree));
+            pending.extend(row.parents.iter().rev().copied());
+        }
     }
+    let (ids, mut trees): (_, Vec<_>) = snapshots.into_iter().map(|(id, tree)| (id, (tree, Some(boundary)))).unzip();
+    let mut plan = Objects { ids, ..Default::default() };
     let mut reader = store.reader();
     let mut seen = HashSet::new();
     let mut have = HashSet::from([boundary]);

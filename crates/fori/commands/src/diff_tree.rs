@@ -1585,6 +1585,12 @@ fn compare_with_ancestry<H: HashKind>(
             top_level(&trees, before, after, opts.top_sources(), emit)?;
         }
         output.unchanged(before, after, walk, source.as_mut())?;
+        if let Some(drivers) = &opts.drivers {
+            drivers.prepare_tree_paths::<H>(
+                &ctx.repo,
+                output.queue.pairs.iter().map(|pair| queue::name(&output.queue.paths, pair.path.clone())),
+            )?;
+        }
     }
     let receipt = output.finish(promisor)?;
     if partial {

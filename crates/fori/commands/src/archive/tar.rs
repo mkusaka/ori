@@ -58,7 +58,7 @@ pub(super) fn encode<H: HashKind>(
     time: u64,
     mask: u32,
 ) -> Result<Vec<u8>> {
-    encode_with(entries, commit, time, mask, |_, _, _| Err(invalid()))
+    encode_with(entries, commit, time, mask, usize::MAX, |_, _| Err(invalid()))
 }
 
 /// Send each deferred blob after the records preceding it. Return the
@@ -68,7 +68,8 @@ pub(super) fn encode_with<H: HashKind>(
     commit: Option<Id<H>>,
     time: u64,
     mask: u32,
-    mut stream: impl FnMut(&[u8], &Id<H>, u64) -> Result<()>,
+    limit: usize,
+    mut stream: impl FnMut(&[u8], Option<(&Id<H>, u64)>) -> Result<()>,
 ) -> Result<Vec<u8>> {
     let mut sent = 0;
     let mut out = Vec::new();
@@ -135,10 +136,14 @@ pub(super) fn encode_with<H: HashKind>(
             if kind != b'0' || !body.is_empty() {
                 return Err(invalid());
             }
-            stream(&out, &entry.id, size)?;
+            stream(&out, Some((&entry.id, size)))?;
             sent = (sent + out.len() % 10240 + (size % 10240) as usize) % 10240;
             out.clear();
             out.resize((512 - sent % 512) % 512, 0);
+        } else if out.len() >= limit {
+            stream(&out, None)?;
+            sent = (sent + out.len() % 10240) % 10240;
+            out.clear();
         }
     }
     let tail = 10240 - (sent + out.len() % 10240) % 10240;

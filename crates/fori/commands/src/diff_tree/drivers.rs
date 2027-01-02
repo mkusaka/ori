@@ -29,8 +29,16 @@ struct Driver {
     table: Option<Box<dyn crate::notes::cache::Cache>>,
 }
 
+enum Rule {
+    Set,
+    Unset,
+    Named(Vec<u8>),
+    Unspecified,
+}
+
 pub(crate) struct Drivers {
     attrs: RefCell<Attributes>,
+    paths: Option<RefCell<BTreeMap<Vec<u8>, Rule>>>,
     root: PathBuf,
     prefix: OsString,
     global: Driver,
@@ -92,7 +100,7 @@ impl Drivers {
         external: bool,
         textconv: bool,
     ) -> Result<Option<Box<Self>>> {
-        Self::build_with_attributes(ctx, cfg, root, external, textconv, true, None)
+        Self::build_with_attributes(ctx, cfg, root, external, textconv, (true, false), None)
     }
     pub(super) fn build_with_attributes(
         ctx: Option<&Context<'_>>,
@@ -100,9 +108,10 @@ impl Drivers {
         root: &Path,
         external: bool,
         textconv: bool,
-        porcelain: bool,
+        (porcelain, tree_diff): (bool, bool),
         source: Option<Attributes>,
     ) -> Result<Option<Box<Self>>> {
+        let indexed = tree_diff && source.is_none() && ctx.is_some_and(|ctx| ctx.repo.layout.worktree.is_some());
         let mut global = Driver::default();
         if external {
             if let Some(command) = std::env::var_os("GIT_EXTERNAL_DIFF") {
@@ -157,7 +166,8 @@ impl Drivers {
                 d.table = Some(crate::notes::cache::open(ctx, name, program.as_bytes())?);
             }
         }
-        if source.is_none()
+        if !indexed
+            && source.is_none()
             && named.is_empty()
             && global.command.is_none()
             && !root.join(".gitattributes").exists()
@@ -187,6 +197,7 @@ impl Drivers {
         };
         Ok(Some(Box::new(Self {
             attrs: RefCell::new(attrs),
+            paths: indexed.then(RefCell::default),
             root: root.to_owned(),
             prefix: ctx.map_or_else(OsString::new, |ctx| OsString::from_vec(ctx.repo.layout.prefix.clone())),
             global,
@@ -235,7 +246,41 @@ impl Drivers {
             }
         }
     }
+    pub(super) fn prepare_tree_paths<'a, H: HashKind>(
+        &self,
+        repo: &fori_repo::Repository,
+        paths: impl Iterator<Item = Result<&'a [u8]>>,
+    ) -> Result<()> {
+        let Some(paths_cache) = &self.paths else { return Ok(()) };
+        // A two-tree diff has not read the index for driver selection.
+        let index = fori_index::Index::<H>::empty();
+        let mut cleaner = fori_work::Cleaner::new(repo, &index)?;
+        let mut cache = paths_cache.borrow_mut();
+        cache.clear();
+        for path in paths {
+            let path = path?;
+            let rule = match cleaner.checkout_attributes(path)?.get(b"diff") {
+                Attribute::Set => Rule::Set,
+                Attribute::Unset => Rule::Unset,
+                Attribute::Value(name) => Rule::Named(name.to_vec()),
+                Attribute::Unspecified => Rule::Unspecified,
+            };
+            cache.insert(path.to_vec(), rule);
+        }
+        Ok(())
+    }
     pub(super) fn choose(&self, path: &[u8], mode: u32) -> Choice<'_> {
+        if let Some(paths) = &self.paths
+            && let Some(rule) = paths.borrow().get(path)
+        {
+            let attr = match rule {
+                Rule::Set => Attribute::Set,
+                Rule::Unset => Attribute::Unset,
+                Rule::Named(name) => Attribute::Value(name),
+                Rule::Unspecified => Attribute::Unspecified,
+            };
+            return self.for_attribute(attr, mode);
+        }
         self.for_attribute(self.attrs.borrow_mut().query(path, false).get(b"diff"), mode)
     }
     fn for_attribute(&self, attr: Attribute<'_>, mode: u32) -> Choice<'_> {

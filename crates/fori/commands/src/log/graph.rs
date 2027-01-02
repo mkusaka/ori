@@ -391,8 +391,8 @@ impl<H: HashKind> Graph<H> {
         emit(row.finish(width));
         self.prior = at;
         self.last.clear();
-        self.spreading = merge && added > 0;
-        if merge && (at < self.limit || destinations.first().is_some_and(|&n| n < self.limit)) {
+        self.spreading = merge && (at < self.limit || destinations.first().is_some_and(|&n| n < self.limit));
+        if self.spreading {
             let mut row = Row::default();
             let mut bridge = None;
             'outer: for i in 0..size {
@@ -542,6 +542,20 @@ impl<H: HashKind> Graph<H> {
         *route = cells;
         Ok(jump)
     }
+}
+
+#[test]
+fn octopus_expansion_continues_preceding_post_merge_lanes() -> Result<()> {
+    use fori_core::Sha1;
+    let oid = |n| Id::<Sha1>::from_bytes(&[n; 20]).expect("SHA-1 width");
+    let mut graph = Graph::new(&Settings::default(), false, None);
+    graph.lanes = (1..=3).map(|n| Lane { id: oid(n), merged: false, color: 0 }).collect();
+    let mut out = Vec::new();
+    graph.draw(oid(1), &[oid(4), oid(2)], b'*', b"", Some(b"one\n"), &mut out)?;
+    out.clear();
+    graph.draw(oid(2), &[oid(5), oid(6), oid(7)], b'*', b"", Some(b"two\n"), &mut out)?;
+    assert!(out.starts_with(b"| | \\"), "{}", String::from_utf8_lossy(&out));
+    Ok(())
 }
 
 #[test]

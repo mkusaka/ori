@@ -1249,7 +1249,11 @@ impl Options {
                 ctx.and_then(|ctx| ctx.repo.layout.worktree.as_deref()).unwrap_or(cwd),
                 external && (options.patch || probe),
                 options.textconv && (options.patch || options.pickaxe.is_some() || probe),
-                porcelain,
+                (
+                    porcelain,
+                    command == Command::Diff
+                        && (revs.len() >= 2 || revs.iter().any(|rev| rev.windows(2).any(|w| w == b".."))),
+                ),
                 attributes,
             )?;
             if options.patch && options.pickaxe.is_some() && options.drivers.as_ref().is_some_and(|d| d.has_external())

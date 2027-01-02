@@ -17235,6 +17235,26 @@ def push_snapshots(r, ssh=False):
     r.setup('-C', '../peer', 'fsck', '--full', '--strict')
 
 
+def push_merge_fast_forward(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.write('main-file', b'main\n')
+    r.setup('add', 'main-file')
+    r.setup('commit', '-qm', 'main')
+    r.setup('clone', '--bare', '--no-local', '-q', '.', '../peer')
+    r.setup('-C', '../peer', 'config', '--remove-section', 'remote.origin')
+    r.setup('-C', '../peer', 'config', 'receive.autogc', 'false')
+    r.setup('checkout', '-q', 'topic')
+    r.write('topic-file', b'topic\n')
+    r.setup('add', 'topic-file')
+    r.setup('commit', '-qm', 'topic')
+    r.setup('checkout', '-q', 'main')
+    r.setup('merge', '--no-ff', '-qm', 'merge topic', 'topic')
+    yield step('push', '../peer', 'main:main')
+    assert r.setup('-C', '../peer', 'show', 'main^2:topic-file') == b'topic\n'
+    r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+
+
 def push_roundtrip(r, ssh=False):
     seed(r)
     r.setup('clone', '--bare', '--no-local', '-q', '.', '../peer')
@@ -17277,6 +17297,7 @@ if test -f veto; then exit 1; fi
 
 
 cases = {'init.storage': object_storage, 'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.phases': clone_phases, 'clone.bundle': clone_bundle, 'fetch.bundle': fetch_bundle, 'fetch.linked-bundle': linked_bundle, 'clone.worktree': clone_worktree, 'clone.ssh-arguments': clone_ssh_arguments, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
+         'push.merge-fast-forward': push_merge_fast_forward,
          'push.refmaps': push_refmaps, 'push.tracking-lease': push_tracking_lease,
          'push.group': push_group, 'push.partial': push_partial, 'push.selection': push_selection,
          'send-pack.match-missing': lambda r: send_match_failure(r, 'missing'),

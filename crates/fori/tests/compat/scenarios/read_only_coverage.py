@@ -256,6 +256,31 @@ def patch_blob_replacements(r):
         yield step(*args)
 
 
+def nested_diff_attributes(r):
+    seed(r)
+    r.write('dir/blob', b'older text\n')
+    r.setup('add', 'dir/blob')
+    r.setup('commit', '-qm', 'old')
+    r.write('dir/.gitattributes', b'blob binary\n')
+    r.write('dir/blob', b'newer text\n')
+    r.setup('add', 'dir')
+    r.setup('commit', '-qm', 'new')
+    for flags in (('--stat',), ('--numstat',), ('-p',)):
+        yield step('diff', *flags, 'HEAD^', 'HEAD')
+    (r.cwd / 'dir' / '.gitattributes').unlink()
+    yield step('diff', '--stat', 'HEAD^..HEAD')
+
+
+def tag_many_merged(r):
+    seed(r)
+    for i in range(20):
+        r.setup('tag', f'older-{i}')
+    r.setup('commit', '--allow-empty', '-qm', 'newer')
+    r.setup('tag', 'zz-newer')
+    for flag in ('--merged', '--no-merged'):
+        yield step('tag', flag, 'HEAD^')
+
+
 def word_boundary_grep(r):
     seed(r)
     r.write('a', b'if @if@ bifb\n_ifi\n')
@@ -359,6 +384,8 @@ cases = {
     'look.batch-pack-recency': batch_pack_recency,
     'look.batch-tracking-error': batch_tracking_error,
     'look.patch-blob-replacements': patch_blob_replacements,
+    'look.nested-diff-attributes': nested_diff_attributes,
+    'look.tag-many-merged': tag_many_merged,
     'log.diff-status': log_diff_status,
     'log.message-sizes': log_sizes,
     'look.last-modified-boundaries': modified_boundaries,

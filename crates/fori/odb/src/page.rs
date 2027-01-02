@@ -46,45 +46,41 @@ pub type Read = (Result<ObjectKind>, Vec<u8>);
 
 impl<H: HashKind> crate::ObjectStore<H> {
     /// Reads a known list of small objects for a caller that keeps every body.
-    /// Packs are decoded front to back, on a few threads, and the results are
-    /// in the order of `ids`, each with its own error.
+    /// Packs are decoded front to back with one reader to bound the pack
+    /// cache; results preserve input order and individual errors.
     pub fn read_all(&self, ids: &[Id<H>]) -> Result<Vec<Read>> {
         let mut order = Vec::new();
         pack_order(self.indexes(false).ok().as_ref(), ids, &mut order);
-        let next = std::sync::atomic::AtomicUsize::new(0);
         let reuse = self.shows() && !self.packs.display.is_empty();
-        let work = || {
-            let mut reader = self.reader();
-            let mut read = Vec::new();
-            loop {
-                let start = next.fetch_add(32, std::sync::atomic::Ordering::Relaxed);
-                let Some(run) = order.get(start..).filter(|rest| !rest.is_empty()) else { return read };
-                for &(_, _, at) in run.iter().take(32) {
-                    if let Some(id) = ids.get(at) {
-                        let mut data = Vec::new();
-                        let kind = if reuse { reader.read_display(id, &mut data) } else { reader.read(id, &mut data) };
-                        read.push((at, (kind, data)));
-                    }
-                }
+        let mut reader = self.reader();
+        let mut read = Vec::with_capacity(ids.len());
+        for (_, _, at) in order {
+            if let Some(id) = ids.get(at) {
+                let mut data = Vec::new();
+                let kind = if reuse {
+                    reader
+                        .display_bytes(id, &mut data, |out, _, size| {
+                            // Avoid geometric capacity overhead while retaining all these bodies.
+                            out.reserve_exact(size.min(1 << 20) as usize);
+                            Ok(())
+                        })
+                        .map(|(kind, _)| kind)
+                } else {
+                    reader.read(id, &mut data)
+                };
+                read.push((at, (kind, data)));
             }
-        };
-        let mut read = std::thread::scope(|scope| -> Result<_> {
-            let mut workers = Vec::new();
-            for _ in 1..fori_core::threads(ids.len() / 128).min(4) {
-                let worker = std::thread::Builder::new().spawn_scoped(scope, work);
-                workers.push(worker.map_err(|e| Error::io("start object reader", "odb", e))?);
-            }
-            let mut read = work();
-            for worker in workers {
-                read.extend(worker.join().map_err(|_| Error::invalid("object reader failed"))?);
-            }
-            Ok(read)
-        })?;
+        }
         read.sort_unstable_by_key(|(at, _)| *at);
         if read.len() != ids.len() {
             return Err(Error::corrupt("object batch lost a request"));
         }
         Ok(read.into_iter().map(|(_, result)| result).collect())
+    }
+
+    /// Bound the delta cache for a display command that retains decoded bodies itself.
+    pub fn limit_delta_cache(&mut self, bytes: usize) {
+        self.options.delta_cache_bytes = Some(self.options.delta_cache_bytes.unwrap_or(bytes).min(bytes));
     }
 
     /// Share small display bodies between a patch walk and its tree and blob readers.
