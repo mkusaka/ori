@@ -10,6 +10,7 @@ python3 "$d/run.py" --upstream "$g" --fori "$g" --jobs 2 --filter '^first$'
 python3 "$d/verify.py" --upstream "$g"
 python3 "$d/controls.py" --upstream "$g"
 python3 "$d/ignore_matrix.py" --upstream "$g" --fori "$FORI_BINARY"
+python3 "$d/operands.py" --upstream "$g/bin/git" --fori "$FORI_BINARY" --quick
 python3 "$d/run.py" --upstream "$g" --fori "$FORI_BINARY" --jobs 2 --json results.json
 python3 "$d/together.py" --upstream "$g" --fori "$FORI_BINARY" --seed 41 --writers 2
 python3 "$d/faults.py" --upstream "$g" --fori "$FORI_BINARY" --command add --seed 42
@@ -28,6 +29,8 @@ Fixtures disable automatic maintenance (`maintenance.auto=false`, `gc.auto=0`). 
 `index-pack.bytewise` feeds a small pack through one-byte writes. `cat-file.stalled` withholds reads on a large blob once output starts. The runner terminates the command's process group on timeout. State includes worktree hard-link groups as well as symlink targets.
 
 `ignore_matrix.py` compares ignored and untracked status, check-ignore return codes and output for root and directory spellings, negations and tracked paths, newline and NUL input, and negative check-attr warnings. Supply `--kind` to run one format instead of all four.
+
+`operands.py` uses actual executable paths and case-sensitive Git configuration (`core.ignorecase=false`) on every fixture. The fixed-seed `--quick` panel fails on any difference and is capped at two minutes in Linux CI. Omit `--quick` for the discovery matrix and pass `--json differences.jsonl` to keep the mismatches. The comparison uses exit status, exact stdout, diagnostic classes and state (files, index rows, refs and metadata; not index stat refreshes or unreachable objects). Use `--command 'reflog show'` or `--site subdir` to rerun a subset, and `--self-check` to require equality in discovery mode too.
 
 `unverified-progress` is a refusal, never equality. Only `sequence.todo-lock` step 2 and `sequence.range-nil-reset` step 1 can report it. Git must continue to the expected tail and fori must refuse `cherry-pick --continue` with status 128, the exact diagnostic and unchanged raw state. Verify abort and skip independently on copies. Missing proof, changed files or mismatched strict fsck results remain failures. Git self-comparisons cannot use this class.
 

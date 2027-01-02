@@ -63,7 +63,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut args = args.iter().map(|a| a.as_bytes());
     while let Some(arg) = args.next() {
         match arg {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 opts.paths.extend(args);
                 break;
             }
@@ -129,7 +129,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--untracked-cache" | b"--force-untracked-cache" => opts.cache_enabled = Some(true),
             b"--no-untracked-cache" => opts.cache_enabled = Some(false),
             b"--refresh" | b"--really-refresh" => opts.set(Operation::Refresh(arg == b"--really-refresh"))?,
-            b"--again" | b"-g" => opts.set(Operation::Again)?,
+            b"--again" | b"-g" => {
+                // Like Git's reupdate callback, consume the remaining words as paths.
+                opts.set(Operation::Again)?;
+                opts.paths.extend(args);
+                break;
+            }
             b"--stdin" | b"--index-info" => {
                 if args.len() != 0 || !opts.paths.is_empty() {
                     return Ok(ExitStatus::Usage);
@@ -529,6 +534,7 @@ fn work<H: HashKind>(
         return Ok(status);
     }
     if opts.op == Operation::Again {
+        ctx.root()?;
         let args = std::mem::take(&mut paths)
             .into_iter()
             .map(std::os::unix::ffi::OsStringExt::from_vec)
@@ -539,7 +545,9 @@ fn work<H: HashKind>(
         }
         let head = crate::revision::head::<H>(&ctx.repo.layout)?;
         crate::stage::changes(&ctx.objects()?, head.id, &base.index, false, |change| {
-            if change.after.is_some() && spec.matches(change.path, None)? {
+            if let Some(after) = change.after
+                && spec.matches_entry(change.path, after.mode == 0o160000, None)?
+            {
                 paths.push(change.path.to_vec());
             }
             Ok(())
@@ -577,11 +585,14 @@ fn work<H: HashKind>(
         let tracked = entry.is_some();
         match std::fs::symlink_metadata(&file) {
             Ok(m) if m.is_dir() => {
-                if !opts.add
-                    || entry.is_some_and(|e| e.mode != 0o160000)
-                    || opts.chmod.is_some()
-                    || !file.join(".git").try_exists().map_err(|e| Error::io("inspect", &file, e))?
-                {
+                let existing_link = entry.is_some_and(|e| e.mode == 0o160000);
+                if (!existing_link && (!opts.add || tracked)) || opts.chmod.is_some() {
+                    return Err(Error::unsupported("update-index directory"));
+                }
+                if !file.join(".git").try_exists().map_err(|e| Error::io("inspect", &file, e))? {
+                    if existing_link {
+                        continue;
+                    }
                     return Err(Error::unsupported("update-index directory"));
                 }
                 check_collision(&base, &path, Operation::Work)?;

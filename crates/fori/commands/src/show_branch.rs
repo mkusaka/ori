@@ -32,8 +32,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if args.is_empty() {
         args.extend(ctx.repo.config.all("showbranch.default").flatten());
     }
+    let mut options = true;
     for arg in args {
-        match arg {
+        match if options { arg } else { b"" } {
+            b"--" | b"--end-of-options" => options = false,
             b"--list" => {
                 show.list = true;
                 show.more = 0;
@@ -86,8 +88,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 show.list = more < 0;
                 show.more = more.max(0) as usize;
             }
-            _ if arg.starts_with(b"-") || arg.iter().any(|c| b"*?[".contains(c)) => {
-                return Err(Error::unsupported("show-branch option or glob"));
+            [b'-', b'-', option @ ..] => {
+                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(option));
+                return crate::help::usage_error(b"show-branch");
+            }
+            [b'-', option, ..] => {
+                eprintln!("error: unknown switch `{}'", char::from(*option));
+                return crate::help::usage_error(b"show-branch");
             }
             _ if !show.names.iter().any(|name| name == arg) => show.names.push(arg.to_vec()),
             _ => (),
@@ -257,15 +264,75 @@ impl Display {
         if self.current && head.id.is_some() && !self.names.iter().any(|name| short(name) == short(&head.name)) {
             self.names.push(short(&head.name).to_vec());
         }
+        if self.reflog.is_none() {
+            for name in std::mem::take(&mut self.names) {
+                let mut matched = Vec::new();
+                match ranges::commit(ctx, &store, &name) {
+                    Ok(id) => matched.push((name, id)),
+                    Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(msg) if msg == "expected commit") => {
+                    }
+                    Err(err) if revision::unresolved_operand(&err) => {
+                        if !name.iter().any(|b| b"*?[".contains(b)) {
+                            return Err(Error::invalid(format!(
+                                "bad sha1 reference {}",
+                                String::from_utf8_lossy(&name)
+                            )));
+                        }
+                        let pattern = fori_repo::Pattern::new(&name, false, false);
+                        let depth = name.iter().filter(|&&b| b == b'/').count();
+                        let mut data = Vec::new();
+                        let refs = revision::refs::<H>(&ctx.repo.layout)?;
+                        ranges::ref_pages(&*refs, b"refs/", |page| {
+                            for row in page.rows() {
+                                let at = memchr::memrchr_iter(b'/', row.name).nth(depth).map_or(0, |i| i + 1);
+                                if pattern.matches(&row.name[at..])
+                                    && let Some(id) = ranges::peel(&store, row.id, &mut data)?
+                                {
+                                    let label = if let Some(branch) = row.name.strip_prefix(b"refs/heads/") {
+                                        if revision::resolve::<H>(ctx, branch).is_ok_and(|rev| rev.id == row.id) {
+                                            branch
+                                        } else {
+                                            row.name.strip_prefix(b"refs/").unwrap_or(row.name)
+                                        }
+                                    } else if row.name.starts_with(b"refs/tags/") {
+                                        row.name.strip_prefix(b"refs/").unwrap_or(row.name)
+                                    } else {
+                                        row.name
+                                    };
+                                    if self.names.iter().any(|name| name == label)
+                                        || matched.iter().any(|(name, _)| name == label)
+                                    {
+                                        continue;
+                                    }
+                                    if self.names.len() + matched.len() >= 26 {
+                                        return Err(Error::unsupported("show-branch column limit"));
+                                    }
+                                    matched.push((label.to_vec(), id));
+                                }
+                            }
+                            Ok(())
+                        })?;
+                        if matched.is_empty() {
+                            eprintln!("error: no matching refs with {}", String::from_utf8_lossy(&name));
+                        }
+                        matched.sort_by(|(a, _), (b, _)| natural(a, b));
+                    }
+                    Err(err) => return Err(err),
+                }
+                for (name, id) in matched {
+                    if !self.names.contains(&name) {
+                        self.names.push(name);
+                        tips.push(id);
+                    }
+                }
+            }
+        }
         if self.names.is_empty() {
             writeln!(std::io::stderr(), "No revs to be shown.").map_err(output_error)?;
             return Ok(ExitStatus::Success);
         }
         if self.names.len() > 26 {
             return Err(Error::unsupported("show-branch column limit"));
-        }
-        if self.reflog.is_none() {
-            tips = self.names.iter().map(|n| ranges::commit(ctx, &store, n)).collect::<Result<Vec<_>>>()?;
         }
         let mut history = ranges::history(ctx, &store)?;
         if self.bases {

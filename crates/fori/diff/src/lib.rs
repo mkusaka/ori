@@ -54,6 +54,12 @@ pub struct Change<'a, H: HashKind> {
     pub after: Option<Item<H>>,
 }
 
+impl<H: HashKind> Change<'_, H> {
+    pub fn gitlink(&self) -> bool {
+        self.before.is_some_and(|item| item.mode == 0o160000) || self.after.is_some_and(|item| item.mode == 0o160000)
+    }
+}
+
 /// A directory sorts as if followed by a slash, not the terminating NUL.
 pub fn base_name_compare(a: &[u8], am: u32, b: &[u8], bm: u32) -> Ordering {
     // Tree rows usually have short names or a short common prefix. Compare

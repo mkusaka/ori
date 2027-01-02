@@ -1,5 +1,5 @@
 use crate::{Context, ExitStatus, patch_id::Upstream, ranges, revision};
-use fori_core::{Format, HashKind, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_history::{Commit, Need, Options, Page};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
@@ -10,7 +10,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(arg) = args.next() {
         match arg {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 names.extend(args);
                 break;
             }
@@ -19,12 +19,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--abbrev" => width = None,
             b"--no-abbrev" => width = Some(0),
             _ if let Some(value) = arg.strip_prefix(b"--abbrev=") => width = Some(revision::number(value)?),
-            [b'-', ..] => return Ok(ExitStatus::Usage),
+            [b'-', b'-', option @ ..] => {
+                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(option));
+                return crate::help::usage_error(b"cherry");
+            }
+            [b'-', option, ..] => {
+                eprintln!("error: unknown switch `{}'", char::from(*option));
+                return crate::help::usage_error(b"cherry");
+            }
             _ => names.push(arg),
         }
     }
     if names.len() > 3 {
-        return Ok(ExitStatus::Usage);
+        names.clear();
     }
     match ctx.repo.layout.format {
         Format::Sha1 => compare::<Sha1>(ctx, &names, verbose, width),
@@ -38,14 +45,40 @@ fn compare<H: HashKind>(
     width: Option<usize>,
 ) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
-    let head = ranges::commit(ctx, &store, names.get(1).copied().unwrap_or(b"HEAD"))?;
-    let upstream = ranges::commit(ctx, &store, names.first().copied().unwrap_or(b"@{upstream}"))?;
+    let commit = |name: &[u8]| {
+        ranges::commit(ctx, &store, name).map_err(|err| {
+            if revision::unresolved_operand(&err)
+                || matches!(err.reason(), fori_core::Reason::Invalid(msg) if msg == "expected commit")
+            {
+                Error::invalid(format!("unknown commit {}", String::from_utf8_lossy(name)))
+            } else {
+                err
+            }
+        })
+    };
+    let prior = if names.is_empty() {
+        match ranges::commit(ctx, &store, b"@{upstream}") {
+            Ok(id) => Some(id),
+            Err(err) if crate::rev_parse::mark_failure(&err) || revision::is_missing(&err) => {
+                eprintln!("Could not find a tracked remote branch, please specify <upstream> manually.");
+                return crate::help::usage_error(b"cherry");
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+    let head = commit(names.get(1).copied().unwrap_or(b"HEAD"))?;
+    let upstream = match prior {
+        Some(id) => id,
+        None => commit(names[0])?,
+    };
     if head == upstream {
         return Ok(ExitStatus::Success);
     }
     let mut excluded = vec![upstream];
     if let Some(limit) = names.get(2) {
-        excluded.push(ranges::commit(ctx, &store, limit)?);
+        excluded.push(commit(limit)?);
     }
     let minimum = match width {
         None => revision::minimum(&ctx.repo.config, &store)?,

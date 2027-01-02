@@ -185,7 +185,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 enum Candidate {
-    Probe,
+    Probe(bool),
     Tracked(bool),
     Other,
 }
@@ -215,7 +215,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         if self.paths.only_negative() && !path.starts_with(self.prefix) {
             return Ok(false);
         }
-        let directory = matches!(candidate, Candidate::Tracked(true));
+        let directory = matches!(candidate, Candidate::Tracked(true) | Candidate::Probe(true));
         let attrs =
             self.attributes.as_mut().map(|source| source.resolve_entry(&self.paths, path, directory)).transpose()?;
         if self.required.is_empty() {
@@ -224,7 +224,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         // Only rows eligible for display count. Git's show_ce records hits
         // before subtraction, but its untracked walk already pruned exclusions.
         match candidate {
-            Candidate::Probe => return self.paths.matches_positive(path, attrs.as_ref()),
+            Candidate::Probe(_) => return self.paths.matches_positive(path, directory, attrs.as_ref()),
             Candidate::Other if !self.paths.matches(path, attrs.as_ref())? => return Ok(false),
             _ => (),
         }

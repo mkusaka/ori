@@ -183,7 +183,7 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
         for (slot, observation) in page.tracked() {
             let entry = base.index.entry(slot)?;
             if entry.flags.skip_worktree && (!sparse || !matches!(observation, Observation::Present(_)))
-                || !output.selected(entry.path, super::Candidate::Probe)?
+                || !output.selected(entry.path, super::Candidate::Probe(entry.mode == 0o160000))?
             {
                 continue;
             }

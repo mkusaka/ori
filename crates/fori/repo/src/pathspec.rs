@@ -283,9 +283,6 @@ impl Item {
         let len = self.fixed().len().min(path.len());
         self.text[..len] == path[..len] || self.magic.icase && self.text[..len].eq_ignore_ascii_case(&path[..len])
     }
-    fn applies(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
-        Ok(self.matches(path) && self.attributes_match(attrs)?)
-    }
     fn attributes_match(&self, attrs: Option<&Resolved<'_>>) -> Result<bool> {
         if self.magic.requirements.is_empty() {
             return Ok(true);
@@ -641,7 +638,7 @@ impl Pathspec {
             }
             negative = true;
         }
-        Ok(negative && self.matches_positive(path, attrs)?)
+        Ok(negative && self.matches_positive(path, false, attrs)?)
     }
     pub fn needs_object_mode(&self, path: &[u8], directory: bool) -> bool {
         let mut negative = false;
@@ -838,12 +835,12 @@ impl Pathspec {
     }
 
     /// An excluded index row can still satisfy a positive --error-unmatch argument.
-    pub fn matches_positive(&self, path: &[u8], attrs: Option<&Resolved<'_>>) -> Result<bool> {
+    pub fn matches_positive(&self, path: &[u8], directory: bool, attrs: Option<&Resolved<'_>>) -> Result<bool> {
         if self.only_negative {
             return Ok(true);
         }
         for item in &self.items {
-            if !item.magic.exclude && item.applies(path, attrs)? {
+            if !item.magic.exclude && item.match_kind(path, directory).is_some() && item.attributes_match(attrs)? {
                 return Ok(true);
             }
         }

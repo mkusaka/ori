@@ -148,8 +148,9 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options, files: &[&[u8]]) -> Res
         // one left by removing a final dot, asks about the empty basename in
         // that directory: a negative match on its parent does not propagate.
         let trailing = !path.is_empty() && matches!(raw.rsplit(|b| *b == b'/').next(), Some(b"" | b"." | b".."));
-        let mut tracked = !image.directory(&path).is_empty();
-        if trailing {
+        let gitlink = trailing && cursor.get(&path, 0)?.is_some_and(|entry| entry.mode == 0o160000);
+        let mut tracked = gitlink || !image.directory(&path).is_empty();
+        if trailing && !gitlink {
             path.push(b'/');
         } else if !path.is_empty() {
             for stage in 0..=3 {
@@ -173,7 +174,8 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options, files: &[&[u8]]) -> Res
             };
             let spec = ctx.repo.config.pathspec(prefix, &[OsStr::from_bytes(spec).into()])?;
             for slot in image.slots() {
-                if spec.matches(image.path(slot)?, None)? {
+                let entry = image.entry(slot)?;
+                if spec.matches_entry(entry.path, entry.mode == 0o160000, None)? {
                     tracked = true;
                     break;
                 }

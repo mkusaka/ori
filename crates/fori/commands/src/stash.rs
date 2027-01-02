@@ -1032,6 +1032,7 @@ fn create_inner<H: HashKind>(
         |name: &[u8]| if attributes { Ok(attr_tracked.contains(name)) } else { spec.matches(name, None) };
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut candidates = Vec::new();
+    let mut missing_gitlinks = Vec::new();
     let mut attrs = (push && exact)
         .then(|| fori_work::SnapshotAttributes::from_index(&ctx.repo, index, |id, buf| objects.read(id, buf)))
         .transpose()?;
@@ -1043,13 +1044,23 @@ fn create_inner<H: HashKind>(
     })?;
     for (slot, actual) in index.slots().zip(scan.tracked.iter().copied()) {
         let e = index.entry(slot)?;
-        // Non-recursive stash records the indexed gitlink, not the child HEAD or
-        // dirty files: Git's diff drops directories before update-index sees them.
-        if e.mode == 0o160000
-            && e.flags == Default::default()
-            && actual.map_or(capture.is_some(), |file| file.mode & 0o170000 == 0o040000)
-        {
-            continue;
+        // Git ignores gitlinks when deciding whether there is anything to stash.
+        // If there is, its worktree tree records selected removals, but not a
+        // different child HEAD or dirty files inside a populated child.
+        if e.mode == 0o160000 && e.flags == Default::default() {
+            if actual.is_none() {
+                if capture.is_none()
+                    && !staged
+                    && (!scoped
+                        || if attributes { selected_path(e.path)? } else { spec.matches_entry(e.path, true, None)? })
+                {
+                    missing_gitlinks.push(e.path);
+                }
+                continue;
+            }
+            if actual.is_some_and(|file| file.mode & 0o170000 == 0o040000) {
+                continue;
+            }
         }
         // Absent skipped entries stay in both saved trees, including collapsed subtrees.
         if sparse && e.flags.skip_worktree && actual.is_none() && !e.flags.intent_to_add && !e.flags.assume_valid {
@@ -1112,7 +1123,8 @@ fn create_inner<H: HashKind>(
     let mut additions = std::collections::HashSet::new();
     let mut recreated = Vec::new();
     let mut deleted = Vec::new();
-    let missing = candidates.iter().any(|(_, actual, selected)| *selected && actual.is_none());
+    let missing =
+        !missing_gitlinks.is_empty() || candidates.iter().any(|(_, actual, selected)| *selected && actual.is_none());
     if !exact && !staged {
         fori_diff::staged(&trees, Some(base.tree), index, fori_diff::Intent::Show, |change| {
             if change.before.is_none() && missing {
@@ -1260,10 +1272,6 @@ fn create_inner<H: HashKind>(
                 flags: Default::default(),
             }));
         }
-        edits.sort_unstable_by_key(|edit| match edit {
-            Edit::Remove(path) | Edit::Stat(path, _) => *path,
-            Edit::Put(entry) => entry.path,
-        });
     }
     // Git's test for local changes passes over submodules, staged or not.
     let mut staged_match = false;
@@ -1286,6 +1294,19 @@ fn create_inner<H: HashKind>(
             ctx.line(b"No local changes to save")?;
         }
         return Ok(ExitStatus::Success);
+    }
+    let sort_edits = !recreated.is_empty() || batch || !missing_gitlinks.is_empty();
+    for path in missing_gitlinks {
+        if !additions.contains(path) {
+            edits.push(Edit::Remove(path));
+            deleted.push((path.to_vec(), None));
+        }
+    }
+    if sort_edits {
+        edits.sort_unstable_by_key(|edit| match edit {
+            Edit::Remove(path) | Edit::Stat(path, _) => *path,
+            Edit::Put(entry) => entry.path,
+        });
     }
     if scoped && include.is_some() {
         let literal = ctx.repo.config.pathspec_defaults.resolved()?.literal == Some(true);

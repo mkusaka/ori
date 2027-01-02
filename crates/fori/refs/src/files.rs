@@ -602,7 +602,7 @@ impl<H: HashKind> Files<H> {
         } else {
             key
         };
-        let name = RefName::for_deletion(bytes)?;
+        let name = RefName::for_deletion(bytes).map_err(|_| Error::invalid("invalid lookup reference name"))?;
         let mut path = self.loose_path(name)?;
         if key.ends_with(b"/") {
             path.push("");

@@ -115,8 +115,10 @@ pub(super) fn run_with_boundary(
     opts.depth =
         usize::try_from(ctx.repo.config.integer("pack.depth", 50)?).map_err(|_| Error::invalid("pack.depth"))?;
     let mut words = args.iter();
+    let mut options = true;
     while let Some(arg) = words.next() {
-        match arg.as_bytes() {
+        match if options { arg.as_bytes() } else { b"" } {
+            b"--" | b"--end-of-options" => options = false,
             b"--stdout" => plan.stdout = true,
             b"--revs" => plan.revs = true,
             b"--shallow" => plan.shallow = true,
@@ -230,7 +232,14 @@ pub(super) fn run_with_boundary(
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| Error::invalid("pack compression"))?
             }
-            bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("pack-objects option")),
+            [b'-', b'-', option @ ..] => {
+                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(option));
+                return crate::help::usage_error(b"pack-objects");
+            }
+            [b'-', option, ..] => {
+                eprintln!("error: unknown switch `{}'", char::from(*option));
+                return crate::help::usage_error(b"pack-objects");
+            }
             _ if plan.prefix.is_none() => plan.prefix = Some(arg.clone()),
             _ => return Ok(ExitStatus::Usage),
         }

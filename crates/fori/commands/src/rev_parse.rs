@@ -768,6 +768,10 @@ pub(super) fn missing_path(arg: &std::ffi::OsStr) -> Error {
 
 /// Git setup.c:verify_filename: may this operand be a path without a "--" before it?
 pub(super) fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
+    looks_like_pathspec(arg) || is_filename(ctx, arg, prefixed).unwrap_or(false)
+}
+
+pub(super) fn looks_like_pathspec(arg: &[u8]) -> bool {
     let mut bytes = arg.iter();
     while let Some(b) = bytes.next() {
         match b {
@@ -778,19 +782,79 @@ pub(super) fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
             _ => (),
         }
     }
-    if arg.starts_with(b":(") {
-        return true;
+    arg.starts_with(b":(")
+}
+
+/// Unlike the path fallback, revision/filename ambiguity requires a real file.
+pub(super) fn is_filename(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> Result<bool> {
+    if arg.is_empty() {
+        // Git stats the cwd prefix for an empty word passed from below the root.
+        return Ok(!prefixed && !ctx.repo.layout.prefix.is_empty());
     }
-    if arg.starts_with(b":/") {
-        return revision::top_path_exists(ctx, arg);
-    }
-    let arg = match arg.strip_prefix(b":!").or_else(|| arg.strip_prefix(b":^")) {
-        Some(b"") => return true,
-        Some(rest) => rest,
-        None => arg,
-    };
     let base = if prefixed { ctx.repo.layout.worktree.as_ref().unwrap_or(&ctx.cwd) } else { &ctx.cwd };
-    std::fs::symlink_metadata(base.join(std::ffi::OsStr::from_bytes(arg))).is_ok()
+    let (base, arg) = if let Some(path) = arg.strip_prefix(b":/") {
+        let path = path.strip_prefix(b"/").unwrap_or(path);
+        (ctx.repo.layout.worktree.as_ref().unwrap_or(base), path)
+    } else if let Some(path) = arg.strip_prefix(b":!").or_else(|| arg.strip_prefix(b":^")) {
+        (base, path)
+    } else {
+        (base, arg)
+    };
+    if arg.is_empty() {
+        return Ok(true);
+    }
+    let path = base.join(std::ffi::OsStr::from_bytes(arg));
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(false),
+        Err(e) => Err(Error::io("inspect revision path", path, e)),
+    }
+}
+
+/// After command-specific options have been parsed, a path can start an
+/// implicit `--` list only if the same operand did not resolve as a revision.
+pub(super) fn implicit_path(ctx: &Context<'_>, arg: &[u8]) -> Result<bool> {
+    if arg.starts_with(b"-") || !is_path(ctx, arg, false) {
+        return Ok(false);
+    }
+    if arg.is_empty() || arg == b".." {
+        return Ok(true);
+    }
+    let name = arg.strip_prefix(b"^").unwrap_or(arg);
+    let resolves = |name: &[u8]| crate::rev_list::resolves(ctx, if name.is_empty() { b"HEAD" } else { name });
+    let range = if !crate::ranges::object_path(name)
+        && let Some((left, right, _)) = crate::ranges::dots(name)
+    {
+        resolves(left)? && resolves(right)?
+    } else {
+        false
+    };
+    let name = name.strip_suffix(b"^!").or_else(|| name.strip_suffix(b"^@")).unwrap_or(name);
+    if range || resolves(name)? {
+        if ctx.repo.layout.worktree.is_some()
+            && !ctx.cwd.starts_with(&ctx.repo.layout.git_dir)
+            && is_filename(ctx, arg, false)?
+        {
+            return Err(revision::ambiguous_argument(arg, "both revision and filename"));
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub(super) fn verify_paths<'a>(ctx: &Context<'_>, paths: impl IntoIterator<Item = &'a [u8]>) -> Result<()> {
+    for path in paths {
+        if path.starts_with(b"-") {
+            return Err(Error::invalid(format!(
+                "option '{}' must come before non-option arguments",
+                String::from_utf8_lossy(path)
+            )));
+        }
+        if !is_path(ctx, path, false) {
+            return Err(missing_path(std::ffi::OsStr::from_bytes(path)));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn mark_failure(error: &Error) -> bool {

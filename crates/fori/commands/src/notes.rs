@@ -81,7 +81,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut opts = Options { action, separator: Some(b"\n"), ..Options::default() };
     while let Some(arg) = it.next() {
         match arg {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 opts.operands.extend(it);
                 break;
             }
@@ -127,7 +127,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     _ => Part::Blob(value),
                 });
             }
-            arg if arg.starts_with(b"-") => return Err(Error::unsupported("notes option")),
+            [b'-', b'-', option @ ..] => {
+                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(option));
+                return crate::help::usage_error(b"notes");
+            }
+            [b'-', option, ..] => {
+                eprintln!("error: unknown switch `{}'", char::from(*option));
+                return crate::help::usage_error(b"notes");
+            }
             _ => opts.operands.push(arg),
         }
     }
@@ -286,7 +293,15 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
     }
     let arg = opts.operands.last().copied().unwrap_or(b"HEAD");
     if matches!(opts.action, b"list" | b"show") {
-        let target = revision::parse_arg::<H>(ctx, arg, revision::ambiguity::Hint::Any, true, &mut false)?.id;
+        let target = revision::parse_arg::<H>(ctx, arg, revision::ambiguity::Hint::Any, true, &mut false)
+            .map_err(|err| {
+                if revision::unresolved_operand(&err) {
+                    Error::invalid(format!("failed to resolve '{}' as a valid ref.", String::from_utf8_lossy(arg)))
+                } else {
+                    err
+                }
+            })?
+            .id;
         let Some(&note) = notes.get(&target) else {
             eprintln!("error: no note found for object {target}.");
             return Ok(ExitStatus::Failure);
@@ -343,6 +358,32 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
         }
         status = result;
         false
+    } else if action == b"remove" {
+        let mut changed = false;
+        let mut failed = false;
+        for spec in opts.operands.iter().copied().chain(opts.operands.is_empty().then_some(b"HEAD".as_slice())) {
+            let label = String::from_utf8_lossy(spec);
+            let object = match revision::resolve::<H>(ctx, spec) {
+                Ok(rev) => rev.id,
+                Err(err) if revision::unresolved_operand(&err) => {
+                    eprintln!("error: Failed to resolve '{label}' as a valid ref.");
+                    failed = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if notes.remove(&object).is_some() {
+                eprintln!("Removing note for object {label}");
+                changed = true;
+            } else {
+                eprintln!("Object {label} has no note");
+                failed |= !opts.ignore_missing;
+            }
+        }
+        if failed || !changed {
+            return Ok(if failed { ExitStatus::Failure } else { ExitStatus::Success });
+        }
+        true
     } else {
         let target = revision::resolve::<H>(ctx, arg)?.id;
         let previous = notes.get(&target).copied();
@@ -360,29 +401,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
             eprintln!("Overwriting existing notes for object {target}");
         }
         match action {
-            b"remove" => {
-                let mut changed = false;
-                let mut failed = false;
-                for spec in opts.operands.iter().copied().chain(opts.operands.is_empty().then_some(b"HEAD".as_slice()))
-                {
-                    let object = revision::resolve::<H>(ctx, spec)?.id;
-                    let label = String::from_utf8_lossy(spec);
-                    if notes.remove(&object).is_some() {
-                        eprintln!("Removing note for object {label}");
-                        changed = true;
-                    } else {
-                        eprintln!("Object {label} has no note");
-                        failed |= !opts.ignore_missing;
-                    }
-                }
-                if failed {
-                    return Ok(ExitStatus::Failure);
-                }
-                if !changed {
-                    return Ok(ExitStatus::Success);
-                }
-                true
-            }
             b"copy" => {
                 let src = revision::resolve::<H>(
                     ctx,

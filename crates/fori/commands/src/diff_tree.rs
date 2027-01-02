@@ -480,7 +480,10 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         }
         return crate::help::usage_error(b"diff-files");
     }
-    if command == Command::Index && (revs.len() != 1 || revs.iter().any(|rev| crate::ranges::dots(rev).is_some())) {
+    if command == Command::Index
+        && (revs.len() != 1
+            || revs.iter().any(|rev| !crate::ranges::object_path(rev) && crate::ranges::dots(rev).is_some()))
+    {
         if !revs.is_empty() {
             validate(ctx, &revs)?;
         }
@@ -500,6 +503,10 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             eprintln!("usage: git diff --merge-base <commit> [<commit>]");
             return Ok(ExitStatus::Usage);
         }
+    }
+    if command == Command::Tree && revs.len() > 2 {
+        validate(ctx, &revs)?;
+        return Ok(ExitStatus::Success);
     }
     if command == Command::Diff && !opts.cached {
         if revs.len() > 1 && revs.iter().any(|arg| !arg.contains(&b':') && arg.windows(2).any(|w| w == b"..")) {
@@ -689,24 +696,21 @@ impl<H: HashKind> Output<'_, '_, H> {
             self.opts,
         )
     }
-    fn gitlink(c: &Change<'_, H>) -> bool {
-        c.before.is_some_and(|i| i.mode == 0o160000) || c.after.is_some_and(|i| i.mode == 0o160000)
-    }
     fn matches_entry(&self, c: &Change<'_, H>, attrs: Option<&fori_repo::Resolved<'_>>) -> Result<bool> {
         let directory = c.before.is_some_and(|i| i.mode == 0o040000) || c.after.is_some_and(|i| i.mode == 0o040000);
         if directory && attrs.is_some() {
             Ok(self.paths.matches_tree_directory(c.path, self.opts.recursive))
-        } else if (directory || Self::gitlink(c)) && attrs.is_none() {
+        } else if (directory || c.gitlink()) && attrs.is_none() {
             self.paths.matches_directory(c.path, directory)
         } else {
-            self.paths.matches(c.path, attrs)
+            self.paths.matches_entry(c.path, c.gitlink(), attrs)
         }
     }
     fn push_with_attrs(&mut self, c: Change<'_, H>, attrs: Option<&fori_repo::Resolved<'_>>) -> Result<()> {
         if !self.matches_entry(&c, attrs)? {
             return Ok(());
         }
-        self.push_matched(c, Self::gitlink(&c))
+        self.push_matched(c, c.gitlink())
     }
     fn push_matched(&mut self, c: Change<'_, H>, gitlink: bool) -> Result<()> {
         if gitlink
@@ -1305,7 +1309,7 @@ fn compare_with_ancestry<H: HashKind>(
             };
             (Some(tree(base, &map)?), if rest.is_empty() { None } else { Some(tree(right, &map)?) })
         }
-        (Command::Tree, [name], _) if !name.windows(2).any(|p| p == b"..") => {
+        (Command::Tree, [name], _) if crate::ranges::object_path(name) || crate::ranges::dots(name).is_none() => {
             let id = peel(&store, resolve(name)?, Peel::To(ObjectKind::Commit), &mut Vec::new())?.0;
             let mut local;
             let ancestry = match ancestry {
@@ -1373,7 +1377,9 @@ fn compare_with_ancestry<H: HashKind>(
                 )
             }
         }
-        (Command::Diff | Command::Tree, [arg], false) if arg.windows(2).any(|p| p == b"..") => {
+        (Command::Diff | Command::Tree, [arg], false)
+            if !crate::ranges::object_path(arg) && crate::ranges::dots(arg).is_some() =>
+        {
             let mut range = crate::ranges::Range::default();
             let mut history = crate::ranges::history(ctx, &store)?;
             range.add(ctx, &store, &mut history, arg)?;
@@ -2197,7 +2203,7 @@ impl LogDiff {
             output.render.request = request;
             tree_to_tree_with_limit(&stage::Store(store), base, Some(tree), self.opts.max_depth, |c| {
                 if includes(c.path)? {
-                    output.push_matched(c, Output::<'_, '_, H>::gitlink(&c))?;
+                    output.push_matched(c, c.gitlink())?;
                 }
                 Ok(())
             })?;

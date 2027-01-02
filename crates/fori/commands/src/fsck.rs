@@ -41,13 +41,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let raw = arg.as_bytes();
-        if raw == b"--" {
+        if matches!(raw, b"--" | b"--end-of-options") {
             tips.extend(args.map(|arg| arg.as_bytes()));
             break;
         }
         let Some(flag) = raw.strip_prefix(b"--") else {
-            if raw.starts_with(b"-") {
-                return Ok(ExitStatus::Usage);
+            if let [b'-', flag, ..] = raw {
+                eprintln!("error: unknown switch `{}'", char::from(*flag));
+                return crate::help::usage_error(b"fsck");
             }
             tips.push(raw);
             continue;
@@ -68,7 +69,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"root" => opts.root = on,
             b"verbose" => opts.verbose = on,
             b"name-objects" => opts.name_objects = on,
-            _ => return Ok(ExitStatus::Usage),
+            _ => {
+                eprintln!(
+                    "error: unknown option `{}'",
+                    String::from_utf8_lossy(raw.strip_prefix(b"--").unwrap_or(raw))
+                );
+                return crate::help::usage_error(b"fsck");
+            }
         }
     }
     if opts.lost_found {
@@ -956,6 +963,10 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
                     }
                     snapshot.push((tip.id, Root::Argument));
                 }
+                Err(err) if revision::unresolved_operand(&err) => inventory.corrupt(Error::invalid(format!(
+                    "invalid parameter: expected sha1, got '{}'",
+                    String::from_utf8_lossy(arg)
+                ))),
                 Err(err) => inventory.corrupt(err),
             }
         }

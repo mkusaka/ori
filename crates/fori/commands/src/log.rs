@@ -128,41 +128,6 @@ fn mail_options(ctx: &Context<'_>, fmt: &mut Format, encoding: &[u8], encode_hea
 pub(crate) fn show(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     dispatch(ctx, args, Mode::Show)
 }
-// Without an explicit separator, a top-level path can also be a
-// commit-message search. Test the path relative to the repository root.
-fn magic_paths(ctx: &Context<'_>, args: &mut Vec<OsString>) -> Result<()> {
-    if args.iter().any(|s| s == "--") {
-        return Ok(());
-    }
-    for (pos, arg) in args.iter().enumerate() {
-        let raw = arg.as_bytes();
-        if raw == b":" {
-            return Err(Error::invalid("ambiguous argument ':'"));
-        }
-        let path = if let Some(rest) = raw.strip_prefix(b":^").or_else(|| raw.strip_prefix(b":!")) {
-            rest
-        } else if raw.starts_with(b":(") {
-            if let Err(error) = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, std::slice::from_ref(arg)) {
-                return match error.reason() {
-                    fori_core::Reason::Invalid(_) => Err(Error::invalid("invalid pathspec magic")),
-                    _ => Err(error),
-                };
-            }
-            let Some(path) = raw.strip_prefix(b":(exclude)") else { continue };
-            path
-        } else {
-            continue;
-        };
-        if ctx.repo.layout.worktree.is_none()
-            || !path.is_empty() && ctx.cwd.join(std::ffi::OsStr::from_bytes(path)).symlink_metadata().is_err()
-        {
-            continue;
-        }
-        args.insert(pos, "--".into());
-        break;
-    }
-    Ok(())
-}
 
 // Keep the full refname as a revision argument so %S can paint descendants
 // with the nearest bad tip rather than a single synthetic --bisect label.
@@ -738,9 +703,6 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     }
     let fold = grep.fold;
     let filter = grep.compile(ctx, fmt.colour.enabled())?;
-    if !show {
-        magic_paths(ctx, &mut walk)?;
-    }
     if implicit_patch && !output {
         diff.insert(0, "-p".into());
         output = true;
@@ -2044,9 +2006,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                         fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(drop))
                     })
                     .transpose()?;
-                let mut matches = |path: &[u8]| {
+                let mut matches = |path: &[u8], gitlink| {
                     let resolved = attributes.as_mut().map(|source| source.checkout_attributes(path)).transpose()?;
-                    spec.matches(path, resolved.as_ref())
+                    spec.matches_entry(path, gitlink, resolved.as_ref())
                 };
                 let mut view = reflog::paths::View {
                     store: &store,

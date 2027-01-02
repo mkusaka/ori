@@ -41,6 +41,7 @@ struct Mail<'a> {
     unsorted: bool,
     encoding: &'a [u8],
     paths: &'a [OsString],
+    explicit_paths: bool,
     multipart: Option<Multipart<'a>>,
     numbered_files: bool,
     suffix: &'a [u8],
@@ -150,6 +151,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         unsorted: false,
         encoding: &encoding,
         paths: &[],
+        explicit_paths: false,
         multipart: attach
             .as_deref()
             .filter(|b| !b.is_empty())
@@ -336,6 +338,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             _ => match raw {
                 b"--" => {
                     paths = iter.as_slice();
+                    opts.explicit_paths = true;
                     break;
                 }
                 b"--git-completion-helper" | b"--git-completion-helper-all" if args.len() == 1 => {
@@ -346,6 +349,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                     while let Some(word) = iter.next() {
                         if word == "--" {
                             paths = iter.as_slice();
+                            opts.explicit_paths = true;
                             break;
                         }
                         remaining.push(Cow::Borrowed(word));
@@ -420,20 +424,24 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     let mut search = Vec::new();
     let mut standard_notes = opts.comparison.notes.defaults.then_some(true);
     let mut notes_by_default = false;
+    let mut literal = false;
+    let mut inferred = Vec::new();
     let mut iter = remaining.iter().map(Cow::as_ref);
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
-            b"--end-of-options" => {
-                for rev in iter {
-                    if rev.as_bytes().starts_with(b"-") {
-                        return Err(Error::invalid(format!(
-                            "option '{}' must come before non-option arguments",
-                            rev.to_string_lossy()
-                        )));
-                    }
-                    opts.revs.push(rev.as_bytes());
-                }
+            b"--end-of-options" if !literal => literal = true,
+            raw if !opts.explicit_paths && crate::rev_parse::implicit_path(ctx, raw)? => {
+                crate::rev_parse::verify_paths(ctx, iter.clone().map(|p| p.as_bytes()))?;
+                inferred.push(arg.clone());
+                inferred.extend(iter.cloned());
+                paths = &inferred;
                 break;
+            }
+            raw if literal => {
+                if raw.starts_with(b"-") {
+                    crate::rev_parse::verify_paths(ctx, std::iter::once(raw))?;
+                }
+                opts.revs.push(raw);
             }
             b"--output" => {
                 let Some(path) = iter.next() else {
@@ -852,11 +860,24 @@ fn series<H: HashKind>(
         None
     };
     let mut history = ranges::history(ctx, &store)?;
-    let mut range = ranges::Range::default();
+    let mut range = ranges::Range::quiet();
     let mut no_walk = opts.no_walk.is_some();
     for (index, &rev) in opts.revs.iter().enumerate() {
         let excluded = range.negative.len();
-        range.add(ctx, &store, &mut history, rev)?;
+        if let Err(err) = range.add(ctx, &store, &mut history, rev) {
+            if !revision::unresolved_operand(&err) {
+                return Err(err);
+            }
+            if opts.explicit_paths || rev.starts_with(b"^") {
+                return Err(Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(rev))));
+            }
+            if ranges::object_path(rev)
+                && let (name, Some(path)) = revision::split_path(rev)
+            {
+                crate::rev_parse::diagnose::<H>(ctx, name, path, None)?;
+            }
+            return Err(revision::unknown_argument(rev));
+        }
         // An explicit exclusion clears an earlier --no-walk, not a later one.
         if opts.no_walk.is_some_and(|at| index >= at) && range.negative.len() != excluded {
             no_walk = false;
@@ -881,13 +902,37 @@ fn series<H: HashKind>(
     } else if opts.cherry_pick || opts.right_only {
         return Err(Error::unsupported("side selection without a symmetric patch range"));
     }
-    // A root's explicit parent set is empty, not an implicit HEAD selection.
-    if range.tips.is_empty() && !opts.revs.iter().any(|rev| rev.ends_with(b"^@")) {
-        range.tips.push(ranges::commit(ctx, &store, b"HEAD")?);
-    }
-    if !opts.root && opts.walk.max_count.is_none() && range.negative.is_empty() && range.tips.len() == 1 {
-        range.negative.append(&mut range.tips);
-        range.tips.push(ranges::commit(ctx, &store, b"HEAD")?);
+    let head = || {
+        let head = revision::head::<H>(&ctx.repo.layout)?;
+        if head.id.is_none()
+            && let Some(branch) = head.name.strip_prefix(b"refs/heads/")
+        {
+            return Err(Error::invalid(format!(
+                "your current branch '{}' does not have any commits yet",
+                String::from_utf8_lossy(branch)
+            )));
+        }
+        ranges::commit(ctx, &store, b"HEAD")
+    };
+    // A root's explicit parent set and a lone noncommit object are valid
+    // selections, not an instruction to start a default HEAD series.
+    let noncommit = range.tips.is_empty()
+        && range.negative.is_empty()
+        && matches!(opts.revs.as_slice(), [rev] if ranges::object_path(rev));
+    if noncommit {
+        // Without --root, a single pending object is an upstream, even if
+        // it is not a commit. Such an upstream excludes no commits.
+        if !opts.root && opts.walk.max_count.is_none() {
+            range.tips.extend(revision::head::<H>(&ctx.repo.layout)?.id);
+        }
+    } else {
+        if range.tips.is_empty() && !opts.revs.iter().any(|rev| rev.ends_with(b"^@")) {
+            range.tips.push(head()?);
+        }
+        if !opts.root && opts.walk.max_count.is_none() && range.negative.is_empty() && range.tips.len() == 1 {
+            range.negative.append(&mut range.tips);
+            range.tips.push(head()?);
+        }
     }
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
     let diff_args =

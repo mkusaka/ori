@@ -95,6 +95,11 @@ pub(crate) fn exists(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
 }
 
 fn check_exists<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<ExitStatus> {
+    if name.starts_with(b"/") || name.split(|&byte| byte == b'/').any(|part| part == b"..") {
+        // Do not open a path outside the ref namespace, even to check existence.
+        eprintln!("error: failed to look up reference: Invalid argument");
+        return Ok(ExitStatus::Failure);
+    }
     let layout = &ctx.repo.layout;
     let raw = if layout.ref_storage == fori_repo::RefStorage::Files || matches!(name, b"FETCH_HEAD" | b"MERGE_HEAD") {
         let (git, common) = layout.ref_dirs();
@@ -103,11 +108,14 @@ fn check_exists<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<ExitStatu
         // Table keys compare literally; no valid key has empty components.
         Ok(false)
     } else {
-        let refs = revision::refs::<H>(layout)?;
-        RefName::for_deletion(name).and_then(|n| refs.read(n)).map(|value| value.is_some())
+        match RefName::for_deletion(name) {
+            Ok(name) => revision::refs::<H>(layout)?.read(name).map(|value| value.is_some()),
+            Err(_) => Ok(false),
+        }
     };
     // A non-ref symlink can disappear or point to a directory at open time.
     let raw = raw.or_else(|e| match e.reason() {
+        fori_core::Reason::Invalid(reason) if reason == "invalid lookup reference name" => Ok(false),
         fori_core::Reason::Io { action: "read loose reference", source, .. }
             if matches!(source.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory) =>
         {

@@ -271,6 +271,10 @@ fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
+            b"--end-of-options" if !checkout => {
+                opts.paths.extend(args.cloned());
+                break;
+            }
             b"--" => {
                 if list_checkout && !opts.paths.is_empty() {
                     return Err(Error::invalid(format!(
@@ -407,6 +411,9 @@ impl<'a> Options<'a> {
 
 fn dispatch(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     fori_core::trace::mode("path");
+    if opts.work {
+        ctx.root()?;
+    }
     if opts.paths.is_empty() {
         return Err(Error::invalid("you must specify path(s) to restore"));
     }

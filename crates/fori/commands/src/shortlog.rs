@@ -107,13 +107,13 @@ impl Report {
         let store = ctx.objects::<H>()?;
         let attribute_index = list.attribute_index(ctx)?;
         let mut history = ranges::history(ctx, &store)?;
-        let mut range = ranges::Range::default();
+        let mut range = ranges::Range::quiet();
         list.filter_log(&mut history, &store, &ctx.repo, attribute_index.as_ref())?;
         let mut cherry = false;
         let mut mark = false;
         let mut boundary = false;
         let mut side = None;
-        for arg in list.revs {
+        for (index, &arg) in list.revs.iter().enumerate() {
             match arg {
                 b"--cherry-pick" => cherry = true,
                 b"--cherry-mark" => mark = true,
@@ -129,7 +129,7 @@ impl Report {
                     history.simplify_by_decoration(labels.into_keys());
                     list.walk.simplify_merges = true;
                 }
-                _ => range.add(ctx, &store, &mut history, arg)?,
+                _ => range.add(ctx, &store, &mut history, arg).map_err(|err| list.range_error(index, arg, err))?,
             }
         }
         if cherry && mark {
@@ -312,7 +312,7 @@ fn parse(args: &[OsString]) -> Result<Option<(Report, Vec<OsString>)>> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 revs.push(arg.clone());
                 revs.extend(args.cloned());
                 break;
@@ -423,8 +423,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut query = crate::log::MessageQuery::default();
     let mut options = Vec::new();
     let mut parsing = true;
+    let mut literal = false;
     for arg in &revs {
+        if parsing && arg == "--end-of-options" {
+            literal = true;
+            continue;
+        }
         parsing &= arg != "--";
+        if parsing && literal && arg.as_bytes().starts_with(b"-") {
+            eprintln!("error: unrecognized argument: {}", arg.to_string_lossy());
+            return crate::help::usage_error(b"shortlog");
+        }
         if parsing && arg == "--cherry" {
             options.extend(["--right-only".into(), "--cherry-mark".into(), "--no-merges".into()]);
         } else if parsing && arg == "--bisect" {

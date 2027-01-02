@@ -708,7 +708,10 @@ fn collect<H: HashKind>(
         // all display checks precede staging and the real index stays intact.
         for r in &mut records {
             if let Some(plan) = &selection
-                && !plan.matches(names.get(r.name.clone()).ok_or_else(|| Error::corrupt("status path"))?)
+                && !plan.matches(
+                    names.get(r.name.clone()).ok_or_else(|| Error::corrupt("status path"))?,
+                    r.index.mode == 0o160000 || r.head.mode == 0o160000,
+                )
             {
                 continue;
             }
@@ -726,6 +729,13 @@ fn collect<H: HashKind>(
                 _ => b'M',
             };
             r.y = b'.';
+            if r.disk == 0o160000 && r.sub[0] == b'S' {
+                // Staging the child HEAD does not stage modifications inside the child.
+                r.sub[1] = b'.';
+                if r.sub[2..] != *b".." {
+                    r.y = b'M';
+                }
+            }
             if r.disk == 0 {
                 r.index = empty;
             } else {

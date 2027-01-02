@@ -339,7 +339,7 @@ impl<H: HashKind> Selection<H> {
         if !include {
             let mut cursor = base.index.cursor();
             crate::stage::changes(objects, head, &base.index, false, |change| {
-                let directory = change.after.or(change.before).is_some_and(|item| item.mode == 0o160000);
+                let directory = change.gitlink();
                 let selected = if ordered {
                     specs.binary_search_by(|path| path.as_slice().cmp(change.path)).is_ok()
                 } else if let Some(patterns) = &patterns {
@@ -447,8 +447,8 @@ impl<H: HashKind> Selection<H> {
         Ok(self.base.projected(self.undo.project(ctx, &self.base)?))
     }
 
-    pub(super) fn matches(&self, path: &[u8]) -> bool {
-        self.specs.iter().any(|spec| add::matches(spec, path))
+    pub(super) fn matches(&self, path: &[u8], gitlink: bool) -> bool {
+        self.specs.iter().any(|spec| fori_repo::matches_literal_entry(spec, path, gitlink))
     }
 
     fn stage(self, ctx: &mut Context<'_>, objects: &ObjectStore<H>) -> Result<StagedPaths<H>> {

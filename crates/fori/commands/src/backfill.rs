@@ -23,10 +23,37 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
     let mut revisions = Vec::new();
     let mut stdin = false;
     let mut input = Vec::new();
+    let mut batch = None;
+    let mut literals = false;
+    let explicit = args.iter().any(|arg| arg == "--");
+    let original = args;
     let mut args = args.iter();
-    for arg in args.by_ref() {
+    let paths: &[OsString];
+    loop {
+        let Some(arg) = args.next() else {
+            paths = &[];
+            break;
+        };
         match arg.as_bytes() {
-            b"--" => break,
+            b"--" => {
+                paths = args.as_slice();
+                break;
+            }
+            b"--end-of-options" if !literals => literals = true,
+            a if !literals && (a == b"--min-batch-size" || a.starts_with(b"--min-batch-size=")) => {
+                let raw = a.strip_prefix(b"--min-batch-size=").or_else(|| args.next().map(|s| s.as_bytes()));
+                let Some(size) = raw.and_then(|s| revision::number(s).ok()) else {
+                    eprintln!("error: option `min-batch-size' expects a non-negative integer");
+                    return crate::help::usage_error(b"backfill");
+                };
+                batch = Some(size.clamp(1, 50_000));
+            }
+            a if !explicit && crate::rev_parse::implicit_path(ctx, a)? => {
+                crate::rev_parse::verify_paths(ctx, args.clone().map(|s| s.as_bytes()))?;
+                paths = &original[original.len() - args.len() - 1..];
+                break;
+            }
+            a if literals => revisions.push(a),
             b"--sparse" => sparse = true,
             b"--no-sparse" => sparse = false,
             b"--include-edges" => edges = true,
@@ -55,7 +82,8 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
             a => revisions.push(a),
         }
     }
-    let paths = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, args.as_slice())?;
+    let filtered = !paths.is_empty();
+    let paths = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
     if paths.needs_attributes() {
         return Err(Error::unsupported("backfill attribute pathspec"));
     }
@@ -70,7 +98,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
     };
     let store = ctx.objects::<H>()?;
     let mut history = ranges::history(ctx, &store)?;
-    let mut range = ranges::Range::default();
+    let mut range = ranges::Range::quiet();
     if stdin {
         const LIMIT: u64 = 1 << 20;
         std::io::stdin().lock().take(LIMIT + 1).read_to_end(&mut input).map_err(|e| Error::io("read", "stdin", e))?;
@@ -85,16 +113,17 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
             revisions.push(rev);
         }
     }
-    if revisions.is_empty() {
+    if revisions.is_empty() && revision::head::<H>(&ctx.repo.layout)?.id.is_some() {
         revisions.push(b"HEAD");
     }
     for arg in revisions {
         if let Err(e) = range.add(ctx, &store, &mut history, arg) {
-            if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") {
-                return Err(Error::invalid(format!(
-                    "ambiguous argument '{}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
-                    String::from_utf8_lossy(arg)
-                )));
+            if revision::is_missing(&e) {
+                return Err(if explicit || arg.starts_with(b"^") {
+                    Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(arg)))
+                } else {
+                    revision::unknown_argument(arg)
+                });
             }
             return Err(e);
         }
@@ -128,7 +157,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
         blobs: HashSet::new(),
         trees: HashSet::new(),
         path: Vec::new(),
-        filtered: sparse || !args.as_slice().is_empty(),
+        filtered: sparse || filtered,
         traced: (std::env::var_os("GIT_TRACE2_EVENT").is_some()
             || std::env::var_os("GIT_TRACE2_PERF").is_some()
             || config.raw("trace2.eventtarget").is_some()
@@ -144,7 +173,14 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
     }
     // Like builtin/backfill.c:download_batch, use the same remote order, depth
     // and quarantine checks as any other direct request for promised objects.
-    promisor::ensure(ctx, &store, scan.blobs.into_iter().collect())?;
+    let blobs = scan.blobs.into_iter().collect();
+    if let Some(batch) = batch {
+        for ids in promisor::missing(&store, blobs)?.chunks(batch) {
+            promisor::ensure(ctx, &store, ids.to_vec())?;
+        }
+    } else {
+        promisor::ensure(ctx, &store, blobs)?;
+    }
     Ok(ExitStatus::Success)
 }
 

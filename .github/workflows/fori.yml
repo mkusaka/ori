@@ -246,6 +246,10 @@ jobs:
         timeout-minutes: 5
         name: Refuse compatibility-format writers before touching state or stdin
         run: python3 -B crates/fori/tests/compat/revision_writers.py --upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}'
+      - name: Compare fixed-seed revision and path operands
+        if: runner.os == 'Linux' && matrix.kind == 'sha1-files' && matrix.part <= 1
+        timeout-minutes: 2
+        run: python3 -B crates/fori/tests/compat/operands.py --upstream "$FORI_GIT" --fori "$FORI" --quick --seed 90411 --jobs 3
       - name: Test HTTPS with disposable certificates and Git http-backend
         if: ${{ !cancelled() && steps.clients.outcome == 'success' && matrix.kind == 'sha1-files' && matrix.part <= 1 }}
         timeout-minutes: 5

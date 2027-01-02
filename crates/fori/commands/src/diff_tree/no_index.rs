@@ -107,8 +107,14 @@ pub(super) fn repository(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Opt
         if paths.len() != 2
             || !paths.iter().any(|name| {
                 let path = Path::new(name);
-                (path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir))
-                    && ctx.cwd.join(path).canonicalize().is_ok_and(|p| !p.starts_with(root))
+                // Like setup.c:prefix_path_gently, classify without requiring the file to exist.
+                if path.is_absolute() {
+                    return crate::ls_files::within(root, path)
+                        .and_then(|relative| crate::revision::prefix_path(b"", relative.as_os_str().as_bytes()))
+                        .is_err();
+                }
+                path.components().any(|c| c == std::path::Component::ParentDir)
+                    && crate::revision::prefix_path(&ctx.repo.layout.prefix, name.as_bytes()).is_err()
             })
         {
             return Ok(None);

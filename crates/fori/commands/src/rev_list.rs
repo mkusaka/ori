@@ -324,7 +324,7 @@ impl<'a> Listing<'a> {
                     }
                 }
                 _ if !explicit && revision::message_search(arg) && !arg.starts_with(b"-") => {
-                    let file = revision::top_path_exists(ctx, arg);
+                    let file = crate::rev_parse::is_filename(ctx, arg, false)?;
                     // Glob punctuation is also ordinary ERE syntax. Only a failed
                     // lookup may fall back to a wildcard pathspec.
                     if file || arg.iter().any(|c| b"*?[".contains(c)) && ranges::dots(arg).is_none() {
@@ -347,9 +347,9 @@ impl<'a> Listing<'a> {
                     && (arg.starts_with(b":")
                         && crate::rev_parse::is_path(ctx, arg, false)
                         && !resolves(ctx, arg)?
-                        || arg.iter().any(|&c| b"*?[".contains(&c))
-                            && !arg.starts_with(b"-")
+                        || !arg.starts_with(b"-")
                             && !arg.contains(&b':')
+                            && crate::rev_parse::looks_like_pathspec(arg)
                             && !(arg.ends_with(b"}") && arg.windows(2).any(|w| matches!(w, b"^{" | b"@{")))) =>
                 {
                     first_path = Some(arg);
@@ -359,12 +359,9 @@ impl<'a> Listing<'a> {
                     && ctx.repo.layout.worktree.is_some()
                     && !arg.starts_with(b"-")
                     && !name.is_empty()
-                    && ctx.cwd.join(OsStr::from_bytes(name)).symlink_metadata().is_ok() =>
+                    && crate::rev_parse::is_filename(ctx, name, false)? =>
                 {
-                    let resolved = match ctx.repo.layout.format {
-                        Format::Sha1 => revision::resolve::<Sha1>(ctx, name).is_ok(),
-                        Format::Sha256 => revision::resolve::<Sha256>(ctx, name).is_ok(),
-                    };
+                    let resolved = resolves(ctx, name)?;
                     if resolved {
                         return Err(revision::ambiguous_argument(name, "both revision and filename"));
                     }
@@ -379,6 +376,9 @@ impl<'a> Listing<'a> {
             }
         }
         list.path_args = &original[total - args.len() - usize::from(first_path.is_some())..];
+        if first_path.is_some() {
+            crate::rev_parse::verify_paths(ctx, args.clone())?;
+        }
         let paths = first_path.into_iter().chain(args);
         if paths.clone().next().is_some() && ctx.repo.config.pathspec_defaults.icase()?
             || paths.clone().any(|path| path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b)))
@@ -392,11 +392,6 @@ impl<'a> Listing<'a> {
             return Ok(());
         }
         for path in paths {
-            if !explicit
-                && (path.starts_with(b"-") || ctx.cwd.join(OsStr::from_bytes(path)).symlink_metadata().is_err())
-            {
-                return Err(Error::invalid("expected an existing path after revision"));
-            }
             if path.is_empty() {
                 return Err(Error::invalid("empty pathspec"));
             }
@@ -461,7 +456,7 @@ impl<'a> Listing<'a> {
     }
 
     fn invalid_revision(&self, index: usize, arg: &[u8]) -> Error {
-        if self.explicit_paths || self.input_revs.contains(&index) {
+        if self.explicit_paths || self.input_revs.contains(&index) || arg.starts_with(b"^") {
             return Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(arg)));
         }
         revision::unknown_argument(arg)
@@ -539,7 +534,7 @@ pub(crate) fn filter_attributes<'s, H: HashKind>(
         fori_diff::tree_to_tree(&crate::stage::Store(store), old, Some(new), |change| {
             if !hit {
                 let attrs = source.checkout_attributes(change.path)?;
-                hit = spec.matches(change.path, Some(&attrs))?;
+                hit = spec.matches_entry(change.path, change.gitlink(), Some(&attrs))?;
             }
             Ok(())
         })?;
@@ -557,7 +552,7 @@ pub(crate) fn filter_paths<'s, H: HashKind>(
     history.filter_trees_with_prefixes(spec.literal_prefixes(), move |old, new| {
         let mut hit = false;
         let walked = fori_diff::tree_to_tree(&trees, old, Some(new), |change| {
-            hit = spec.matches(change.path, None)?;
+            hit = spec.matches_entry(change.path, change.gitlink(), None)?;
             // As Git's quick tree diff, stop at the first path that counts.
             if hit { Err(fori_core::Error::invalid("path matched")) } else { Ok(()) }
         });

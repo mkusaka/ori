@@ -119,6 +119,11 @@ pub(super) fn is_missing(error: &Error) -> bool {
     matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision")
 }
 
+/// An operand did not name an object, as opposed to a failure reading it.
+pub(super) fn unresolved_operand(error: &Error) -> bool {
+    is_missing(error) || matches!(error.reason(), fori_core::Reason::Unsupported(reason) if reason == "revision suffix")
+}
+
 pub(super) fn invalid_object(spec: &[u8], error: Error) -> Error {
     if is_missing(&error) {
         return Error::invalid(format!("Not a valid object name {}", String::from_utf8_lossy(spec)));

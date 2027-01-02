@@ -102,8 +102,11 @@ pub(super) fn run<H: HashKind>(
         branch.is_some() || matches!(verb, b"apply" | b"pop") && ctx.repo.config.boolean("stash.index", false)?;
     let (mut quiet, mut selector) = (false, None);
     let (mut base_label, mut ours_label, mut theirs_label) = (None, None, None);
+    let mut options = true;
     for arg in args {
-        match arg.as_bytes() {
+        let raw = arg.as_bytes();
+        match if options { raw } else { b"" } {
+            b"--" | b"--end-of-options" => options = false,
             b"-q" | b"--quiet" => quiet = true,
             b"--index" if verb != b"drop" => index = true,
             b"--no-index" if matches!(verb, b"apply" | b"pop") => index = false,
@@ -112,17 +115,24 @@ pub(super) fn run<H: HashKind>(
                 theirs_label = s.strip_prefix(b"--label-theirs=")
             }
             s if verb == b"apply" && s.starts_with(b"--label-base=") => base_label = s.strip_prefix(b"--label-base="),
-            s if !s.starts_with(b"-") && selector.is_some() => {
-                eprintln!(
-                    "Too many revisions specified: '{}' '{}'",
-                    String::from_utf8_lossy(selector.unwrap_or_default()),
-                    String::from_utf8_lossy(s)
-                );
-                return Ok(ExitStatus::Fatal);
+            [b'-', b'-', option @ ..] => {
+                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(option));
+                return crate::help::usage_error(b"stash");
             }
-            s if !s.starts_with(b"-") && selector.is_none() => selector = Some(s),
-            _ if verb == b"drop" => return Ok(ExitStatus::Usage),
-            _ => return Err(Error::unsupported("stash apply option")),
+            [b'-', option, ..] => {
+                eprintln!("error: unknown switch `{}'", char::from(*option));
+                return crate::help::usage_error(b"stash");
+            }
+            _ => {
+                if let Some(first) = selector.replace(raw) {
+                    eprintln!(
+                        "Too many revisions specified: '{}' '{}'",
+                        String::from_utf8_lossy(first),
+                        arg.to_string_lossy()
+                    );
+                    return Ok(ExitStatus::Fatal);
+                }
+            }
         }
     }
     let name = RefName::new(STASH)?;

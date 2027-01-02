@@ -60,7 +60,7 @@ impl<'a> Options<'a> {
                 continue;
             }
             match arg {
-                b"--" => flags = false,
+                b"--" | b"--end-of-options" => flags = false,
                 b"--full-name" => self.full_name = true,
                 b"--no-full-name" => self.full_name = false,
                 b"--full-tree" => self.full_tree = true,
@@ -159,10 +159,13 @@ fn specs(ctx: &Context<'_>, prefix: &[u8], paths: &[&[u8]]) -> Result<Vec<Vec<u8
             (&[][..], raw)
         } else if let Some(raw) = arg.strip_prefix(b":(literal)") {
             (prefix, raw)
-        } else if arg.starts_with(b":") || arg.starts_with(b"/") {
-            return Err(Error::unsupported("ls-tree pathspec magic or absolute path"));
+        } else if arg.starts_with(b"/") {
+            let path = crate::ls_files::within(ctx.root()?, std::path::Path::new(std::ffi::OsStr::from_bytes(arg)))?;
+            (&[][..], path.as_os_str().as_bytes())
+        } else if matches!(arg, [b':', b'(' | b'!' | b'^', ..]) {
+            return Err(Error::unsupported("ls-tree pathspec magic"));
         } else {
-            (prefix, arg)
+            (prefix, arg.strip_prefix(b":").unwrap_or(arg))
         };
         let mut name = revision::prefix_path(base, path)?;
         if !name.is_empty() && (path.ends_with(b"/") || path == b"." || path.ends_with(b"/.")) {
@@ -275,6 +278,7 @@ impl<H: HashKind> Listing<'_, H> {
                         selected = true;
                         descend = true;
                     } else if spec.is_empty()
+                        || entry.item.mode == 0o160000 && spec.strip_suffix(b"/") == Some(path)
                         || path
                             .strip_prefix(spec.as_slice())
                             .is_some_and(|tail| tail.is_empty() || spec.ends_with(b"/") || tail.starts_with(b"/"))

@@ -32,6 +32,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let mut opts = Options::default();
     let mut path_args = Vec::new();
     let mut paths = false;
+    let mut literal = false;
     let explicit = args.iter().any(|v| v == "--");
     let mut args = args.iter();
     while let Some(word) = args.next() {
@@ -41,6 +42,13 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
                 b"--" => {
                     paths = true;
                     continue;
+                }
+                b"--end-of-options" if !literal => {
+                    literal = true;
+                    continue;
+                }
+                _ if literal && arg.starts_with(b"-") => {
+                    crate::rev_parse::verify_paths(ctx, std::iter::once(arg))?;
                 }
                 b"--recursive" => {
                     opts.depth = usize::MAX;
@@ -87,15 +95,31 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
                 }
                 continue;
             }
+            if !explicit && crate::rev_parse::implicit_path(ctx, arg)? {
+                crate::rev_parse::verify_paths(ctx, args.clone().map(|word| word.as_bytes()))?;
+                paths = true;
+                path_args.push(word.clone());
+                continue;
+            }
+            let invalid = |err| {
+                if revision::unresolved_operand(&err) {
+                    if explicit || arg.starts_with(b"^") {
+                        Error::invalid(format!("bad revision '{}'", word.to_string_lossy()))
+                    } else {
+                        revision::unknown_argument(arg)
+                    }
+                } else {
+                    err
+                }
+            };
             if arg.starts_with(b"^")
-                || arg.windows(2).any(|s| s == b"..") && !arg.starts_with(b"../") && arg != b".."
-                || revision::split_path(arg).1.is_none()
-                    && (arg.ends_with(b"^!")
+                || !ranges::object_path(arg)
+                    && (arg.windows(2).any(|s| s == b"..") && !arg.starts_with(b"../") && (arg != b".." || explicit)
+                        || arg.ends_with(b"^!")
                         || arg.ends_with(b"^@")
                         || ranges::parent_range(arg).is_ok_and(|p| p.is_some()))
-                    && (explicit || !ctx.cwd.join(word).exists())
             {
-                range.add(ctx, &objects, &mut history, arg)?;
+                range.add(ctx, &objects, &mut history, arg).map_err(invalid)?;
                 continue;
             }
             match revision::resolve::<H>(ctx, arg) {
@@ -112,8 +136,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
                     range.tips.push(id);
                     continue;
                 }
-                Err(e) if explicit || !ctx.cwd.join(word).exists() => return Err(e),
-                Err(_) => paths = true,
+                Err(e) => return Err(invalid(e)),
             }
         }
         path_args.push(word.clone());

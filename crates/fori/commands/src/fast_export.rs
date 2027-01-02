@@ -72,40 +72,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 let mut paths = Vec::new();
                 for arg in args_iter {
                     let path = arg.as_bytes();
-                    if !literal && paths.is_empty() {
-                        match path {
-                            b"--" => {
-                                literal = true;
-                                continue;
-                            }
-                            b"--first-parent" => {
-                                opts.first_parent = true;
-                                continue;
-                            }
-                            b"--reverse" if opts.first_parent => continue,
-                            p if p.starts_with(b"-") => return Err(Error::unsupported("fast-export revision option")),
-                            _ => (),
-                        }
-                    }
-                    if !literal
-                        && !path.starts_with(b":")
-                        && !path.iter().any(|b| b"*?[\\".contains(b))
-                        && ctx.cwd.join(OsStr::from_bytes(path)).symlink_metadata().is_err()
-                    {
-                        if !paths.is_empty() {
-                            return Err(Error::unsupported("fast-export path not in worktree"));
-                        }
-                        opts.args.push(path);
+                    if literal {
+                        paths.push(arg.clone());
                         continue;
                     }
-                    paths.push(arg.clone());
-                }
-                if !paths.is_empty() {
-                    let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &paths)?;
-                    if spec.needs_attributes() {
-                        return Err(Error::unsupported("fast-export attribute pathspec"));
+                    match path {
+                        b"--" => literal = true,
+                        b"--first-parent" => opts.first_parent = true,
+                        b"--reverse" if opts.first_parent => (),
+                        b"--end-of-options" => opts.literal_after = Some(opts.args.len()),
+                        _ => opts.args.push(path),
                     }
-                    opts.paths = Some(std::sync::Arc::new(spec));
+                }
+                if literal {
+                    opts.paths = Some(export_paths(ctx, &paths)?);
                 }
                 break;
             }
@@ -194,8 +174,22 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--no-renames" => opts.detection = Detection::Off,
             name @ (b"--all" | b"--branches" | b"--tags" | b"--remotes") => opts.args.push(name),
-            flag if flag.starts_with(b"-") => return Err(Error::unsupported("fast-export option or pathspec")),
+            flag if flag.starts_with(b"-") => return crate::help::usage_error(b"fast-export"),
             arg => opts.args.push(arg),
+        }
+    }
+    if opts.paths.is_none() {
+        for (i, &arg) in opts.args.iter().enumerate() {
+            if !matches!(arg, b"--all" | b"--branches" | b"--tags" | b"--remotes") && arg.starts_with(b"-") {
+                return crate::help::usage_error(b"fast-export");
+            }
+            if crate::rev_parse::implicit_path(ctx, arg)? {
+                crate::rev_parse::verify_paths(ctx, opts.args[i + 1..].iter().copied())?;
+                let paths = opts.args[i..].iter().map(|p| OsStr::from_bytes(p).to_owned()).collect::<Vec<_>>();
+                opts.paths = Some(export_paths(ctx, &paths)?);
+                opts.args.truncate(i);
+                break;
+            }
         }
     }
     if anonymize {
@@ -225,6 +219,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha1 => export::<Sha1>(ctx, opts),
         Format::Sha256 => export::<Sha256>(ctx, opts),
     }
+}
+
+fn export_paths(ctx: &Context<'_>, paths: &[OsString]) -> Result<std::sync::Arc<fori_repo::Pathspec>> {
+    let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
+    if spec.needs_attributes() {
+        return Err(Error::unsupported("fast-export attribute pathspec"));
+    }
+    Ok(spec.into())
 }
 
 fn invalid() -> Error {
@@ -318,11 +320,8 @@ impl<H: HashKind> Sources<H> {
                 sources.excluded.push(ranges::commit(ctx, store, left)?);
                 name = rest.strip_prefix(b"..").filter(|s| !s.is_empty()).unwrap_or(b"HEAD");
             }
-            let rev = revision::resolve::<H>(ctx, name).map_err(|err| {
-                if matches!(err.reason(), fori_core::Reason::Invalid(message) if message == "Needed a single revision") {
-                    Error::invalid(format!("ambiguous argument '{}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'", String::from_utf8_lossy(arg)))
-                } else { err }
-            })?;
+            let rev = revision::resolve::<H>(ctx, name)
+                .map_err(|err| if revision::is_missing(&err) { revision::unknown_argument(arg) } else { err })?;
             sources.add(store, rev.name.as_deref().unwrap_or(name), rev.id)?;
         }
         if !opts.refspecs.is_empty() {

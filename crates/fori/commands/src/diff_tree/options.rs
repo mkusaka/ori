@@ -732,8 +732,11 @@ impl Options {
                         check_dashed_revision(ctx, arg, explicit)?;
                     }
                     let file = !explicit
-                        && ctx.is_some_and(|ctx| ctx.repo.layout.worktree.is_some())
-                        && cwd.join(std::ffi::OsStr::from_bytes(arg)).symlink_metadata().is_ok();
+                        && !arg.starts_with(b":")
+                        && ctx.is_some_and(|ctx| {
+                            ctx.repo.layout.worktree.is_some()
+                                && crate::rev_parse::is_filename(ctx, arg, false).unwrap_or(false)
+                        });
                     if file
                         && command == Command::Diff
                         && let Some(ctx) = ctx
@@ -747,7 +750,7 @@ impl Options {
                             Some(ctx) => {
                                 let path = crate::rev_parse::is_path(ctx, arg, false);
                                 let found = path && crate::rev_list::resolves(ctx, arg)?;
-                                if found && crate::revision::top_path_exists(ctx, arg) {
+                                if found && crate::rev_parse::is_filename(ctx, arg, false)? {
                                     return Err(crate::revision::ambiguous_argument(arg, "both revision and filename"));
                                 }
                                 path && !found
@@ -757,14 +760,12 @@ impl Options {
                     if !explicit
                         && (command != Command::Log
                             && !arg.contains(&b':')
-                            && arg.iter().any(|b| matches!(b, b'*' | b'?' | b'['))
+                            && crate::rev_parse::looks_like_pathspec(arg)
                             || magic
                             || file)
                     {
-                        if operands_only
-                            && let Some(flag) = iter.clone().map(|a| a.as_bytes()).find(|a| a.starts_with(b"-"))
-                        {
-                            return Err(late_option(flag));
+                        if let Some(ctx) = ctx {
+                            crate::rev_parse::verify_paths(ctx, iter.clone().map(|a| a.as_bytes()))?;
                         }
                         let start = args.len().saturating_sub(iter.len()).saturating_sub(1);
                         implicit = args.get(start..);

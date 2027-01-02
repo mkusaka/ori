@@ -32,24 +32,39 @@ fn dispatch<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exi
         }
         [cmd, tail @ ..] if cmd == "exists" => {
             let usage = "usage: git reflog exists <ref>\n";
-            if matches!(tail, [flag] if flag == "-h") {
-                ctx.line(usage.as_bytes())?;
-                return Ok(ExitStatus::Success);
-            }
-            let name = match tail {
-                [flag, name] if flag == "--" || flag == "--end-of-options" => name,
-                [name] if !name.as_bytes().starts_with(b"-") => name,
-                _ => {
-                    if let Some(option) = tail.first().and_then(|s| s.as_bytes().strip_prefix(b"--"))
-                        && !option.is_empty()
-                    {
-                        eprintln!("error: unknown option `{}'", String::from_utf8_lossy(option));
+            let mut operands = tail.iter().map(|arg| arg.as_bytes());
+            let mut name = None;
+            while let Some(arg) = operands.next() {
+                match arg {
+                    b"--" | b"--end-of-options" => {
+                        name = name.or_else(|| operands.next());
+                        break;
                     }
-                    eprintln!("{usage}");
-                    return Ok(ExitStatus::Usage);
+                    b"-h" => {
+                        ctx.line(usage.as_bytes())?;
+                        return Ok(ExitStatus::Success);
+                    }
+                    [b'-', b'-', option @ ..] => {
+                        eprintln!("error: unknown option `{}'", String::from_utf8_lossy(option));
+                        eprint!("{usage}");
+                        return Ok(ExitStatus::Usage);
+                    }
+                    [b'-', option, ..] => {
+                        eprintln!("error: unknown switch `{}'", char::from(*option));
+                        eprint!("{usage}");
+                        return Ok(ExitStatus::Usage);
+                    }
+                    _ => {
+                        name.get_or_insert(arg);
+                    }
                 }
+            }
+            let Some(name) = name else {
+                eprint!("{usage}");
+                return Ok(ExitStatus::Usage);
             };
-            let Ok(name) = RefName::new(name.as_bytes()) else { return Ok(ExitStatus::Failure) };
+            let name = RefName::new(name)
+                .map_err(|_| Error::invalid(format!("invalid ref format: {}", String::from_utf8_lossy(name))))?;
             Ok(if refs.reflog_exists(name)? { ExitStatus::Success } else { ExitStatus::Failure })
         }
         [cmd, tail @ ..] if cmd == "delete" => prune(ctx, &*refs, tail, Prune::Delete),

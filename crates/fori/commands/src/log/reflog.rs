@@ -88,23 +88,9 @@ fn display<H: HashKind>(
     }
     let rev_list = walk == Walk::RevList;
     let stash_list = matches!(walk, Walk::Stash { .. });
-    let (args, paths) = args.split_at(args.iter().position(|s| s == "--").unwrap_or(args.len()));
-    let path_args = paths;
-    let paths = if let [_, paths @ ..] = paths
-        && !paths.is_empty()
-    {
-        let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
-        if spec.needs_attributes()
-            || stash_list
-                && (ctx.repo.layout.common_dir.join("shallow").exists()
-                    || ctx.repo.layout.common_dir.join("info/grafts").exists())
-        {
-            return Err(Error::unsupported("reflog pathspec with attributes or rewritten ancestry"));
-        }
-        Some(spec)
-    } else {
-        None
-    };
+    let (operands, separator) = args.split_at(args.iter().position(|s| s == "--").unwrap_or(args.len()));
+    let explicit = !separator.is_empty();
+    let mut path_args = separator.get(1..).unwrap_or_default();
     enum Target<'a> {
         Named(&'a [u8]),
         Endpoint(&'a [u8]),
@@ -158,9 +144,17 @@ fn display<H: HashKind>(
     let mut colour = None;
     let mut date = b"".as_slice();
     let mut end = b"\n".as_slice();
-    let mut args = args.iter().map(|s| s.as_bytes());
+    let mut end_options = false;
+    let mut args = operands.iter().map(|s| s.as_bytes());
     while let Some(value) = args.next() {
         match value {
+            b"--end-of-options" if !end_options => end_options = true,
+            _ if end_options && value.starts_with(b"-") => {
+                if explicit {
+                    return Err(invalid_revision(value, true));
+                }
+                crate::rev_parse::verify_paths(ctx, std::iter::once(value))?;
+            }
             b"-z" if rev_list => nul = true,
             b"-z" => end = b"\0",
             b"--no-color" | b"--color=never" => colour = Some(false),
@@ -248,7 +242,7 @@ fn display<H: HashKind>(
             b"--full-index" if !rev_list => full_index = true,
             b"--full-diff" if !rev_list => full_diff = true,
             b"--full-history" if !stash_list => full_history = true,
-            b"--sparse" | b"--dense" if !stash_list && paths.is_none() => (),
+            b"--sparse" | b"--dense" if !stash_list && path_args.is_empty() => (),
             b"--root" | b"--no-root" if !rev_list => root_diff = Some(value == b"--root"),
             b"--source" | b"--no-source" if !rev_list => (),
             b"--relative-date" => date = b"relative",
@@ -407,13 +401,33 @@ fn display<H: HashKind>(
                 }
                 diff_tuning.push(std::ffi::OsStr::from_bytes(value).to_owned());
             }
-            _ if value.starts_with(b"-") => return Err(Error::unsupported("reflog show option")),
+            _ if value.starts_with(b"-") => {
+                return Err(Error::invalid(format!("unrecognized argument: {}", String::from_utf8_lossy(value))));
+            }
+            _ if !explicit && !stash_list && crate::rev_parse::implicit_path(ctx, value)? => {
+                crate::rev_parse::verify_paths(ctx, args.clone())?;
+                path_args = &operands[operands.len() - args.len() - 1..];
+                break;
+            }
             _ if let Some(name) = value.strip_prefix(b"^") => {
                 targets.push((Target::Named(name), !inverted, walking_logs))
             }
             _ => targets.push((Target::Named(value), inverted, walking_logs)),
         }
     }
+    let paths = if path_args.is_empty() {
+        None
+    } else {
+        let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, path_args)?;
+        if spec.needs_attributes()
+            || stash_list
+                && (ctx.repo.layout.common_dir.join("shallow").exists()
+                    || ctx.repo.layout.common_dir.join("info/grafts").exists())
+        {
+            return Err(Error::unsupported("reflog pathspec with attributes or rewritten ancestry"));
+        }
+        Some(spec)
+    };
     if graph {
         return Err(Error::invalid("cannot combine --walk-reflogs with history-limiting options"));
     }
@@ -477,7 +491,8 @@ fn display<H: HashKind>(
         if let Some(colour) = colour {
             diff_args.push(if colour { "--color=always".into() } else { "--no-color".into() });
         }
-        if !full_diff {
+        if !full_diff && !path_args.is_empty() {
+            diff_args.push("--".into());
             diff_args.extend_from_slice(path_args);
         }
         let diff = super::LogDiff::parse(ctx, &diff_args)?
@@ -584,9 +599,9 @@ fn display<H: HashKind>(
         let mut parent_set = None;
         if !stash_list
             && let Target::Named(input) = target
-            && let Some(set) = revision_set(input).map_err(|_| invalid_revision(input, !path_args.is_empty()))?
+            && let Some(set) = revision_set(input).map_err(|_| invalid_revision(input, explicit))?
         {
-            let invalid = || invalid_revision(input, !path_args.is_empty());
+            let invalid = || invalid_revision(input, explicit);
             let lookup_error = |err| if revision::is_missing(&err) { invalid() } else { err };
             let walk = match &mut history {
                 Some(walk) => walk,
@@ -689,29 +704,24 @@ fn display<H: HashKind>(
                 if matches!(walk, Walk::Stash { tag_tip: true }) && input == b"refs/stash" {
                     continue;
                 }
-                let invalid = || invalid_revision(input, !path_args.is_empty());
+                if input.is_empty() && !stash_list {
+                    return Err(invalid_revision(input, explicit));
+                }
+                let invalid = || invalid_revision(input, explicit);
                 let lookup_error = |err| if revision::is_missing(&err) { invalid() } else { err };
                 // setup.c:verify_non_filename checks the argument, not a range
                 // endpoint, a group member, or the implicit HEAD.
                 let check = |tips: &mut tags::Tips<H>, name: &[u8], id| {
                     if !stash_list
-                        && path_args.is_empty()
+                        && !explicit
                         && matches!(target, Target::Named(_))
                         && !input.starts_with(b"-")
                         && !input.is_empty()
                         && ctx.repo.layout.worktree.as_ref().is_some_and(|root| ctx.cwd.starts_with(root))
                         && !ctx.cwd.starts_with(&ctx.repo.layout.git_dir)
+                        && crate::rev_parse::is_filename(ctx, input, false)?
                     {
-                        let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(input));
-                        match path.symlink_metadata() {
-                            Ok(_) => return Err(revision::ambiguous_argument(input, "both revision and filename")),
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                                ) => {}
-                            Err(e) => return Err(Error::io("inspect revision path", path, e)),
-                        }
+                        return Err(revision::ambiguous_argument(input, "both revision and filename"));
                     }
                     tips.check(&store, name, id, negative)
                 };
@@ -772,6 +782,7 @@ fn display<H: HashKind>(
                     check(&mut tips, &[requested, &input[base.len()..]].concat(), id)?;
                     continue;
                 }
+                let default_head = matches!(target, Target::Endpoint(b"HEAD"));
                 let (full, target, tip) = if !stash_list
                     && let Some(found) =
                         revision::reflog::lookup(ctx, refs, requested, spelling, selector.is_some(), true)?
@@ -795,6 +806,15 @@ fn display<H: HashKind>(
                     let target = refs.resolve(RefName::new(&full)?)?;
                     (full, target.name, target.id)
                 };
+                if tip.is_none() && full == b"HEAD" && !stash_list {
+                    if default_head && let Some(branch) = target.strip_prefix(b"refs/heads/") {
+                        return Err(Error::invalid(format!(
+                            "your current branch '{}' does not have any commits yet",
+                            String::from_utf8_lossy(branch)
+                        )));
+                    }
+                    return Err(invalid());
+                }
                 let mut log = read(RefName::new(&full)?)?;
                 let own = log.is_some();
                 let empty = log.as_ref().is_none_or(|log| log.entries().next().is_none());

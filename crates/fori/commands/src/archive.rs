@@ -506,9 +506,10 @@ fn collect<H: HashKind>(
                 Some(cleaner) => cleaner.indexed_path_attributes(&path, dir)?,
                 None => attrs.query(&path, dir),
             };
-            paths.mark_matches(&path, Some(&a), &mut found)?;
+            let gitlink = item.mode == 0o160000;
+            paths.mark_matches_entry(&path, gitlink, Some(&a), &mut found)?;
             if item.mode != 0o040000 {
-                if !paths.matches(&path, Some(&a))? {
+                if !paths.matches_entry(&path, gitlink, Some(&a))? {
                     continue;
                 }
                 if relative.is_none() {
