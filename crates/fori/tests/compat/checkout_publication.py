@@ -329,10 +329,13 @@ def path_inputs(base, trace, kind):
         return
     r, outputs = prepare('installed')
     site = next(s for s in sites if s[0] == 'unlink' and s[2] == '.git/.fori-stage-#/0')
-    p, _ = io_errors.run(trace, r.base, r.root, args, r.env, answers, (*site, errno.EIO), writer)
-    saved, = r.dot.glob('.fori-stage-*/*')
-    check(p.returncode == 128 and b'checkout index was installed' in p.stderr and os.fsencode(saved) in p.stderr, p.stderr)
-    check(saved.read_bytes() == b'unsaved first\n' and [x.read_bytes() for x in outputs] == [b'one\r\n', b'two\r\n'], site)
+    # One failure is retried after the same checks; only a lasting one leaves the file.
+    p, _ = io_errors.run(trace, r.base, r.root, args, dict(r.env, OV_IO_FULL='1'), answers, (*site, errno.EIO), writer)
+    saved = sorted(r.dot.glob('.fori-stage-*/*'))
+    check(p.returncode == 128 and b'checkout index was installed' in p.stderr, p.stderr)
+    check(len(saved) == 2 and all(os.fsencode(x) in p.stderr for x in saved), p.stderr)
+    check([x.read_bytes() for x in saved] == [b'unsaved first\n', b'unsaved second\n']
+          and [x.read_bytes() for x in outputs] == [b'one\r\n', b'two\r\n'], site)
     check(r.git('ls-files -s') == control.git('ls-files -s'), site)
     writers.check_locks(r)
     r.git('fsck --strict')
@@ -3154,7 +3157,8 @@ def sparse_move(base, trace):
             site = next(s for s in sites if s[0] == 'unlink' and s[2] == '.git/.fori-stage-#/0')
             r, dest = prepare(f'{kind}-installed', kind)
             original = dest.lstat()
-            p, _ = io_errors.run(trace, r.base, r.root, args, dict(r.env, **watch), b'', (*site, errno.EIO), 'mv')
+            p, _ = io_errors.run(trace, r.base, r.root, args, dict(r.env, **watch, OV_IO_FULL='1'), b'',
+                                    (*site, errno.EIO), 'mv')
             saved, = r.dot.glob('.fori-stage-*/*')
             check(p.returncode == 128 and b'index was installed' in p.stderr and os.fsencode(saved) in p.stderr, site)
             check(os.path.samestat(original, saved.lstat()) and saved.lstat().st_nlink == 2, site)
