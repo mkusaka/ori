@@ -3471,6 +3471,8 @@ def sparse_inputs(base, trace, kind):
         os.link(local, d/'alias')
         (d/'link').symlink_to('../one')
         os.mkfifo(d/'pipe')
+        # The copied fixture has new inodes, and a stat-dirty file stays in the worktree.
+        r.git('update-index -q --refresh')
         return r, (local, d/'alias', d/'link', d/'pipe', r.root/'in/tracked')
 
     def verify(r):
@@ -3552,11 +3554,13 @@ def sparse_inputs(base, trace, kind):
 
         # Without ignored inputs the installed index backs every eviction.
         tracked = Repo(base/'tracked', FORI, trace, table, seed=seed)
+        tracked.git('update-index -q --refresh')
         p, sites = io_errors.run(trace, tracked.base, tracked.root, args, tracked.env, b'', None, 'sparse')
         check(p.returncode == 0, (cmd, p.stderr))
         verify(tracked)
         site = next(s for s in sites if s[0] == 'rename' and s[2] == '.git/info/sparse-checkout')
         r = Repo(base/'late', FORI, trace, table, seed=seed)
+        r.git('update-index -q --refresh')
         p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', (*site, errno.EIO), 'sparse')
         check(p.returncode == 128 and b'sparse index update was installed' in p.stderr, site)
         verify(r)
@@ -3603,6 +3607,8 @@ def sparse_inputs(base, trace, kind):
             check(os.path.samestat(st, f.lstat()) and st.st_nlink == f.lstat().st_nlink, (site, f))
         check(paths[0].read_bytes() == b'private\n' and os.readlink(paths[2]) == '../one', site)
         check(paths[-1].read_bytes() == b'in\n', site)
+        # Moving the file aside and back advanced its ctime.
+        r.git('update-index -q --refresh')
         r.run(cmd, exe=FORI).check_returncode()
         verify(r)
         check(r.git('ls-files -t') == control.git('ls-files -t'), site)

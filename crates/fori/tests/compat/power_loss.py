@@ -342,6 +342,11 @@ def trial(base, tracer, exe, kind, policy, operation, env, cuts, samples, sought
                            if entry.directory is not None and any(
                                inode is not None and (len(name) in (38, 62) or name.endswith(('.pack', '.idx')))
                                for name, inode in entry.changes))
+        if any(kind == 'unreadable index or worktree' for _, kind, _ in sought):
+            # So can the contents of one renamed index; no default barrier covers them.
+            choices.extend(lambda i, effect, skip=(j, entry): (i, effect) != skip
+                           for j, (effects, _) in enumerate(events[:cut]) for entry in effects
+                           if entry.directory is None)
         choices.extend(arbitrary_masks(events[:cut], samples))
         for policy_index, keep in enumerate(choices):
             state = replay(initial, events[:cut], keep)
