@@ -168,6 +168,7 @@ enum Record {
 #[derive(Default)]
 pub(in crate::table) struct Cursor<H: HashKind> {
     buf: Vec<u8>,
+    start: u64,
     body: u64,
     window: usize,
     at: usize,
@@ -191,6 +192,7 @@ impl<H: HashKind> Cursor<H> {
             return Ok(kind);
         }
         let len = h.u24()?;
+        self.start = pos;
         self.body = pos.checked_add(base as u64).ok_or_else(bad)?;
         self.window = 0;
         let len = len.checked_sub(base).filter(|n| *n != 0).ok_or_else(bad)?;
@@ -364,7 +366,9 @@ impl<H: HashKind> Cursor<H> {
         let mut kind = [0];
         t.read(pos, &mut kind)?;
         if kind == [0] && t.size != 0 {
-            pos = pos.div_ceil(t.size).checked_mul(t.size).ok_or_else(bad)?;
+            // Padding fills a block from its own start. Index blocks that follow
+            // unpadded log blocks do not begin at a multiple of the block size.
+            pos = self.start.checked_add(t.size).filter(|&next| next > pos).ok_or_else(bad)?;
             if pos >= t.end {
                 return Ok(false);
             }

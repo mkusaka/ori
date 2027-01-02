@@ -1210,6 +1210,33 @@ fn linked_reftable_locks_only_stacks_with_updates() -> Test {
     Ok(())
 }
 
+// Git pads the index blocks of the log section, but not the log blocks before them.
+#[test]
+fn every_log_is_found_through_unaligned_index_blocks() -> Test {
+    fn check<H: HashKind>(algo: &str, count: usize) -> Test {
+        let repo = fixture(algo, true, "log-index")?;
+        repo.git(&["config", "reftable.blockSize", "256"]);
+        let names = (0..count).map(|n| format!("refs/heads/many/b{n:04}")).collect::<Vec<_>>();
+        let script = format!(
+            "alias.all=!i=0; while [ $i -lt {count} ]; do printf 'create refs/heads/many/b%04d HEAD\\n' $i; i=$((i+1)); done | git update-ref --stdin"
+        );
+        repo.git(&["-c", &script, "all"]);
+        repo.git(&["pack-refs", "--all"]);
+        let store = fori_refs::Reftable::<H>::new(repo.0.join(".git"));
+        let tip = store.resolve(RefName::new(b"HEAD")?)?.id.ok_or("missing HEAD")?;
+        for name in &names {
+            assert_eq!(store.reflog_tail_mismatch(RefName::new(name.as_bytes())?, &[tip])?, None, "{algo} {name}");
+        }
+        Ok(())
+    }
+    // The top level of the index spans several blocks for 60 logs, not for 600.
+    for count in [60, 600] {
+        check::<Sha1>("sha1", count)?;
+        check::<Sha256>("sha256", count)?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn verification_rejects_a_cached_member_replaced_under_the_same_name() -> Test {
