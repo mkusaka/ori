@@ -400,7 +400,10 @@ pub(super) struct Snapshot<H: HashKind> {
 }
 impl<H: HashKind> Snapshot<H> {
     pub(super) fn changed(&self) -> bool {
-        self.directories.iter().any(|(path, stamp)| fs::metadata(path).and_then(|m| m.modified()).ok() != *stamp)
+        self.directories.iter().any(|(path, stamp)| {
+            fori_core::trace::count("odb", "pack-directory-check");
+            fs::metadata(path).and_then(|m| m.modified()).ok() != *stamp
+        })
     }
     // Bulk callers acquire a complete snapshot through ObjectStore::indexes.
     pub(super) fn iter(&self) -> impl Iterator<Item = &Index<H>> {

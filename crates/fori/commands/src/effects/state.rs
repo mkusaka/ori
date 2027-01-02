@@ -199,6 +199,7 @@ pub(crate) fn commit<H: HashKind>(
     candidate: Option<Held>,
     state: CommitState<'_, H>,
 ) -> Result<()> {
+    let _phase = fori_core::trace::region("commit", "refs");
     state.before_move(store)?;
     // The prepared hook can still veto. Only the post-commit callback consumes the index.
     let candidate = std::cell::RefCell::new(candidate);
@@ -222,6 +223,7 @@ pub(crate) fn commit<H: HashKind>(
             let candidate = candidate.take();
             state.finish(ctx, store, committer, candidate.is_some())?;
             if let Some(index) = candidate {
+                let _phase = fori_core::trace::region("commit", "index-write");
                 index.publish(ctx)?;
             }
             Ok(())

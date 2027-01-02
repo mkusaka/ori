@@ -144,6 +144,13 @@ fn commit_lists_loose_fanout_only_when_it_can_amortize_the_scan() -> io::Result<
     fs::remove_dir_all(dir)?;
     assert!(listed(&loose));
     assert!(!listed(&mostly_packed));
+    let mixed_trace = String::from_utf8_lossy(&mostly_packed);
+    let checks = mixed_trace
+        .lines()
+        .find_map(|line| line.split_once(r#""name":"pack-directory-check","count":"#))
+        .and_then(|(_, tail)| tail.split(['}', ',']).next())
+        .and_then(|count| count.parse::<u32>().ok());
+    assert!(checks.is_some_and(|n| n < 20), "pack-directory checks: {checks:?}");
     let parallel = cfg!(not(target_os = "linux")) && std::thread::available_parallelism()?.get() > 1;
     let trace = String::from_utf8_lossy(&loose);
     for name in ["parallel-stage", "parallel-publish"] {

@@ -168,6 +168,40 @@ fn abort_keeps_a_replacement_directory() -> std::result::Result<(), Box<dyn std:
 }
 
 #[test]
+fn exclusive_publication_does_not_replace_existing_object_names() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("objects");
+    fs::create_dir(&root)?;
+    let store = ObjectStore::<Sha256>::open(&root, &Default::default())?;
+    let mut batch = store.transaction();
+    let id = batch.write(ObjectKind::Blob, b"ours")?;
+    let source = batch.pending.get(&id).ok_or("not staged")?;
+    let path = source.path.clone();
+    let dest = store.destination(&id)?;
+    let mode = Publish::Move { freshen: true };
+    fs::write(&dest, b"peer")?;
+    assert!(store.publish_in(&id, source, &dest, mode, None).is_err());
+    assert_eq!(fs::read(&dest)?, b"peer");
+    fs::remove_file(&dest)?;
+    assert!(store.publish_in(&id, source, &dest, mode, None)?);
+    let moved = source.moved();
+    if moved {
+        assert!(!path.exists());
+        fs::write(&path, b"replacement")?;
+    }
+    drop(batch);
+    if moved {
+        assert_eq!(fs::read(path)?, b"replacement");
+    }
+    let mut actual = Vec::new();
+    assert_eq!(store.read(&id, &mut actual)?, ObjectKind::Blob);
+    assert_eq!(actual, b"ours");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
     let mut root = guard.path().as_os_str().to_owned();
@@ -184,7 +218,7 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // Publication must use the directory a concurrent writer already made.
     assert_eq!(store.open_bucket(dir)?.metadata()?.ino(), inode);
     let mut cached = None;
-    store.publish_in(&id, source, &dest, true, Some(&mut cached))?;
+    store.publish_in(&id, source, &dest, Publish::Link { freshen: true }, Some(&mut cached))?;
     fs::remove_file(&dest)?;
     fs::remove_dir(dir)?;
     // A peer substitutes a link after destination selection. Neither path may publish through it.
@@ -192,7 +226,7 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     fs::create_dir(&elsewhere)?;
     std::os::unix::fs::symlink(&elsewhere, dir)?;
     assert!(store.publish_pending(&id, source, &dest, true).is_err());
-    assert!(store.publish_in(&id, source, &dest, true, Some(&mut cached)).is_err());
+    assert!(store.publish_in(&id, source, &dest, Publish::Link { freshen: true }, Some(&mut cached)).is_err());
     assert!(store.write(ObjectKind::Blob, b"pending").is_err());
     assert!(fs::read_dir(&elsewhere)?.next().is_none());
     fs::remove_file(dir)?;

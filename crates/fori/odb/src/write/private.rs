@@ -7,7 +7,10 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub(super) struct Directory {
     pub path: PathBuf,
@@ -60,12 +63,13 @@ pub(super) struct Staged {
     pub dir: Arc<Directory>,
     pub path: PathBuf,
     original: Identity,
+    moved: AtomicBool,
 }
 
 impl Staged {
     pub(super) fn close(dir: &Arc<Directory>, temp: TempFile) -> Result<Self> {
         let original = fstat(temp.file()).map_err(|e| Error::io("stat", temp.path(), e.into()))?.into();
-        Ok(Self { dir: dir.clone(), path: temp.into_closed_path()?, original })
+        Ok(Self { dir: dir.clone(), path: temp.into_closed_path()?, original, moved: AtomicBool::new(false) })
     }
 
     pub(super) fn name(&self) -> io::Result<&OsStr> {
@@ -97,7 +101,18 @@ impl Staged {
         Ok(())
     }
 
+    pub(super) fn mark_moved(&self) {
+        self.moved.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn moved(&self) -> bool {
+        self.moved.load(Ordering::Relaxed)
+    }
+
     pub(super) fn remove<H: HashKind>(&self, id: &Id<H>) -> io::Result<()> {
+        if self.moved() {
+            return Ok(());
+        }
         self.check(id, Access::Cleanup)?;
         unlinkat(&self.dir.file, self.name()?, AtFlags::empty())?;
         Ok(())

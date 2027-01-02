@@ -36,6 +36,7 @@ impl<H: HashKind, T> BlobPage<H, T> {
         let ids = transaction.write_blobs(&input)?;
         for ((meta, data, _), id) in self.rows.drain(..).zip(ids) {
             apply(meta, id, &data)?;
+            transaction.retain_blob(id, data);
         }
         self.bytes = 0;
         Ok(())
@@ -371,26 +372,13 @@ impl<H: HashKind> ReadTrees<H> for Store<'_, H> {
     }
 }
 
-// A collector may have packed the object and unlinked the loose copy
-// between the batch's catalog lookup and its stat. Reopen by ID once;
-// stored_header bounds its own retries across successive repacks.
-#[cold]
-fn recheck<H: HashKind>(store: &ObjectStore<H>, id: &Id<H>) -> Result<()> {
-    let info = store.reader().stored_header(id)?;
-    // The reader also recognizes the virtual empty tree without storage.
-    if info == (ObjectKind::Tree, 0) && !store.stored(id)? {
-        return Err(id.missing());
-    }
-    Ok(())
-}
-
 impl<H: HashKind> PublishTrees<H> for Store<'_, H> {
     fn verify(&self, ids: &[Id<H>]) -> Result<()> {
         let mut present = Vec::new();
         self.0.probe(ids, &mut present)?;
         for (id, found) in ids.iter().zip(present) {
             if !found {
-                recheck(self.0, id)?;
+                self.0.require_stored(id)?;
             }
         }
         Ok(())
@@ -435,6 +423,7 @@ impl<H: HashKind> PublishTrees<H> for PrivateTrees<'_, H> {
 struct TreeBatch<'a, H: HashKind> {
     existing: Store<'a, H>,
     drafts: std::cell::RefCell<fori_odb::TreeDrafts<H>>,
+    presence: std::cell::RefCell<(fori_odb::TreePresence<'a, H>, Vec<bool>)>,
 }
 impl<H: HashKind> ReadTrees<H> for TreeBatch<'_, H> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
@@ -443,7 +432,14 @@ impl<H: HashKind> ReadTrees<H> for TreeBatch<'_, H> {
 }
 impl<H: HashKind> PublishTrees<H> for TreeBatch<'_, H> {
     fn verify(&self, ids: &[Id<H>]) -> Result<()> {
-        self.existing.verify(ids)
+        let (presence, found) = &mut *self.presence.borrow_mut();
+        presence.probe(ids, found)?;
+        for (id, present) in ids.iter().zip(found.iter()) {
+            if !present {
+                self.existing.0.require_stored(id)?;
+            }
+        }
+        Ok(())
     }
     fn store(&self, data: &[u8]) -> Result<Id<H>> {
         self.drafts.borrow_mut().push(data)
@@ -451,12 +447,17 @@ impl<H: HashKind> PublishTrees<H> for TreeBatch<'_, H> {
 }
 impl<'a, H: HashKind> TreeBatch<'a, H> {
     fn new(objects: &'a ObjectStore<H>) -> Self {
-        Self { existing: Store(objects), drafts: Default::default() }
+        Self {
+            existing: Store(objects),
+            drafts: Default::default(),
+            presence: std::cell::RefCell::new((objects.tree_presence(), Vec::new())),
+        }
     }
 
     fn stage(self) -> Result<fori_odb::Transaction<'a, H>> {
+        let _phase = fori_core::trace::region("odb", "stage-loose");
         let mut pending = self.existing.0.transaction();
-        pending.write_trees(&self.drafts.into_inner())?;
+        pending.write_trees(self.drafts.into_inner(), self.presence.into_inner().0)?;
         Ok(pending)
     }
 }
@@ -482,12 +483,16 @@ pub(crate) fn prepare_trees<'a, H: HashKind>(
     plan: &fori_index::Splice<'_, H>,
 ) -> Result<PendingTrees<'a, H>> {
     let batch = TreeBatch::new(objects);
+    let phase = fori_core::trace::region("index", "build-trees");
     let (root, payload) = fori_diff::trees_for_splice(&batch, plan)?;
+    drop(phase);
     Ok(PendingTrees { root, payload, objects: batch.stage()? })
 }
 pub(super) fn index_tree<H: HashKind>(objects: &ObjectStore<H>, index: &fori_index::Index<H>) -> Result<Id<H>> {
     let batch = TreeBatch::new(objects);
+    let phase = fori_core::trace::region("index", "build-trees");
     let id = fori_diff::trees_from_index(&batch, index)?;
+    drop(phase);
     batch.stage()?.commit()?;
     Ok(id)
 }

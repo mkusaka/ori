@@ -83,6 +83,35 @@ impl Repo {
 }
 
 #[test]
+fn a_tree_batch_rechecks_a_retired_pack_before_publication() -> Test {
+    let repo = Repo::new::<Sha1>("tree-presence")?;
+    let name = repo.git(&["hash-object", "-w", "--stdin"], b"packed leaf");
+    let leaf = Id::<Sha1>::parse(name.trim_ascii())?;
+    let checksum = repo.git(&["pack-objects", ".git/objects/pack/pack"], &name);
+    repo.git(&["prune-packed"], &[]);
+    let store = ObjectStore::<Sha1>::open(repo.objects(), &StoreOptions::default())?;
+    let mut presence = store.tree_presence();
+    let mut found = Vec::new();
+    presence.probe(&[leaf], &mut found)?;
+    assert_eq!(found, [true]);
+    let mut drafts = fori_odb::TreeDrafts::default();
+    let mut bytes = b"100644 leaf\0".to_vec();
+    bytes.extend_from_slice(leaf.as_bytes());
+    let tree = drafts.push(&bytes)?;
+    let mut batch = store.transaction();
+    batch.write_trees(drafts, presence)?;
+
+    let packs = repo.objects().join("pack");
+    let digest = std::str::from_utf8(checksum.trim_ascii())?;
+    fs::rename(packs.join(format!("pack-{digest}.pack")), repo.0.join("retired.pack"))?;
+    fs::File::open(&packs)?.set_modified(std::time::UNIX_EPOCH)?;
+    let error = batch.commit().expect_err("must not publish a tree with a missing leaf");
+    assert!(matches!(error.reason(), fori_core::Reason::Missing(id) if *id == leaf.to_string()));
+    assert!(!store.stored(&tree)?);
+    Ok(())
+}
+
+#[test]
 fn oidset_rows_match_negotiated_ack_output() -> Test {
     fn check<H: HashKind>() -> Test {
         let repo = Repo::new::<H>("ack-order")?;

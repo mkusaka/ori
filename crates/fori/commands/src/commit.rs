@@ -135,6 +135,7 @@ fn prepare_with_blobs<H: HashKind>(
     blobs: Option<&mut summary::Blobs<H>>,
 ) -> Result<Candidate<H>> {
     let snapshot = Snapshot::<H>::read_for_scan(&ctx.repo.layout.index_file)?;
+    let scan_phase = fori_core::trace::region("commit", "scan");
     let (locked, updates) = if all {
         add::selected_with_blobs(ctx, snapshot, &[], &[], blobs)?
     } else {
@@ -172,7 +173,9 @@ fn prepare_with_blobs<H: HashKind>(
         (reservation.bind(snapshot)?, updates)
     };
     let mut checked = if all { locked.check(ctx, updates)? } else { locked.check_observed(ctx, updates)? };
+    drop(scan_phase);
     let tree = checked.tree(ctx, objects)?;
+    let _index = fori_core::trace::region("commit", "index-write");
     let held = if all {
         Some(checked.close(ctx)?)
     } else {
@@ -967,16 +970,18 @@ fn record<H: HashKind>(
         let signature = crate::signature::sign(ctx, &body, Some(key))?;
         insert_signature(&mut body, &signature, H::FORMAT)?;
     }
+    let store_phase = fori_core::trace::region("commit", "commit-object");
     let mut transaction = objects.transaction();
     let id = transaction.write(ObjectKind::Commit, &body)?;
     let reused = !transaction.staged(&id);
-    transaction.commit()?;
+    transaction.commit_one(id, ObjectKind::Commit, &body)?;
     if reused {
         let mut stored = Vec::new();
         if objects.read(&id, &mut stored)? != ObjectKind::Commit || stored != body {
             return Err(Error::corrupt("stored commit"));
         }
     }
+    drop(store_phase);
     let title = message.split(|c| *c == b'\n').next().unwrap_or_default();
     let action = std::env::var_os("GIT_REFLOG_ACTION").unwrap_or_else(|| {
         if opts.amend {
@@ -1025,6 +1030,7 @@ fn record<H: HashKind>(
     retired?;
     let output = (|| {
         if let Some(minimum) = minimum {
+            let _phase = fori_core::trace::region("commit", "summary");
             let hex = id.hex();
             let short = revision::abbreviated(&objects, id, &hex, minimum)?;
             let mut subject = Vec::new();

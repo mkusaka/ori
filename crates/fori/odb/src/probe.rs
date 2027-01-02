@@ -42,6 +42,45 @@ pub struct Abbreviations<'a, H: HashKind> {
 }
 pub(super) type Loose<H> = std::collections::HashMap<u8, Vec<Id<H>>>;
 
+/// Pack evidence scoped to a single tree build. Loose objects are still
+/// checked by name and the caller retries misses immediately by object ID.
+pub struct TreePresence<'a, H: HashKind> {
+    store: &'a ObjectStore<H>,
+    catalog: Option<super::pack::Catalog<H>>,
+    packed: Vec<Id<H>>,
+}
+
+impl<H: HashKind> TreePresence<'_, H> {
+    pub fn probe(&mut self, ids: &[Id<H>], present: &mut Vec<bool>) -> Result<()> {
+        if self.catalog.is_none() && !ids.is_empty() {
+            self.catalog = Some(self.store.current_indexes()?);
+        }
+        present.clear();
+        if let Some(catalog) = &self.catalog {
+            self.store.probe_with(catalog, ids, present, |id| self.packed.push(id))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn same_store(&self, store: &ObjectStore<H>) -> bool {
+        std::ptr::eq(self.store, store)
+    }
+
+    pub(super) fn finish(&self) -> Result<()> {
+        if !self.packed.is_empty() && self.catalog.as_ref().is_some_and(|snapshot| snapshot.changed()) {
+            let catalog = self.store.indexes(true)?;
+            let mut present = Vec::new();
+            self.store.probe_with(&catalog, &self.packed, &mut present, |_| {})?;
+            for (id, found) in self.packed.iter().zip(present) {
+                if !found {
+                    self.store.require_stored(id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<H: HashKind> Abbreviations<'_, H> {
     pub fn widths(&mut self, ids: &[Id<H>], minimum: usize, widths: &mut [usize]) -> Result<()> {
         if self.store.shows() {
@@ -52,6 +91,19 @@ impl<H: HashKind> Abbreviations<'_, H> {
 }
 
 impl<H: HashKind> ObjectStore<H> {
+    /// Retry a presence miss by name; the object may now live in another pack.
+    pub fn require_stored(&self, id: &Id<H>) -> Result<()> {
+        let info = self.reader().stored_header(id)?;
+        if info == (fori_core::ObjectKind::Tree, 0) && !self.stored(id)? {
+            return Err(id.missing());
+        }
+        Ok(())
+    }
+
+    pub fn tree_presence(&self) -> TreePresence<'_, H> {
+        TreePresence { store: self, catalog: None, packed: Vec::new() }
+    }
+
     pub fn abbreviation_reader(&self) -> Abbreviations<'_, H> {
         Abbreviations { store: self, loose: Loose::new() }
     }
@@ -81,8 +133,22 @@ impl<H: HashKind> ObjectStore<H> {
         if ids.is_empty() {
             return Ok(());
         }
+        let catalog = self.current_indexes()?;
+        self.probe_with(&catalog, ids, present, |_| {})
+    }
+
+    fn current_indexes(&self) -> Result<super::pack::Catalog<H>> {
         let catalog = self.indexes(false)?;
-        let catalog = if catalog.changed() { self.indexes(true)? } else { catalog };
+        if catalog.changed() { self.indexes(true) } else { Ok(catalog) }
+    }
+
+    fn probe_with(
+        &self,
+        catalog: &super::pack::Catalog<H>,
+        ids: &[Id<H>],
+        present: &mut Vec<bool>,
+        mut packed: impl FnMut(Id<H>),
+    ) -> Result<()> {
         if ids.len() >= 64 {
             for index in catalog.iter() {
                 index.bulk()?;
@@ -94,6 +160,7 @@ impl<H: HashKind> ObjectStore<H> {
         'id: for (n, id) in ids.iter().enumerate() {
             for index in catalog.iter() {
                 if index.find(id)?.is_some() && !super::temporary_pack(&index.path) {
+                    packed(*id);
                     present.push(true);
                     continue 'id;
                 }

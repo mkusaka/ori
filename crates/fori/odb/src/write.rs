@@ -109,6 +109,80 @@ fn touch(path: &Path) -> bool {
     utimensat(CWD, path, &times, AtFlags::empty()).is_ok()
 }
 
+#[derive(Clone, Copy)]
+enum Publish {
+    Link { freshen: bool },
+    Move { freshen: bool },
+}
+
+impl Publish {
+    fn freshen(self) -> bool {
+        match self {
+            Self::Link { freshen } | Self::Move { freshen } => freshen,
+        }
+    }
+
+    // Returns false on collision; callers still verify the existing object.
+    fn install<H: HashKind>(
+        self,
+        id: &Id<H>,
+        source: &Staged,
+        parent: &fs::File,
+        leaf: &std::ffi::OsStr,
+    ) -> io::Result<bool> {
+        use rustix::{
+            fs::{RenameFlags, renameat_with},
+            io::Errno,
+        };
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicU8, Ordering},
+        };
+        const UNKNOWN: u8 = 0;
+        const SUPPORTED: u8 = 1;
+        const UNSUPPORTED: u8 = 2;
+        static CAPABILITY: AtomicU8 = AtomicU8::new(UNKNOWN);
+        static FIRST_MOVE: Mutex<()> = Mutex::new(());
+        let name = source.name()?;
+        if matches!(self, Self::Move { .. }) {
+            // On an unsupported filesystem the first batch must not probe
+            // once per worker. Once known, writers never take this mutex.
+            let _probe = (CAPABILITY.load(Ordering::Relaxed) == UNKNOWN)
+                .then(|| FIRST_MOVE.lock().map_err(|_| io::Error::other("object publisher failed")))
+                .transpose()?;
+            let capability = CAPABILITY.load(Ordering::Relaxed);
+            if capability != UNSUPPORTED {
+                source.check(id, Access::Publish)?;
+                let moved = match renameat_with(&source.dir.file, name, parent, leaf, RenameFlags::NOREPLACE) {
+                    Ok(()) => Some(true),
+                    Err(Errno::EXIST) => Some(false),
+                    Err(e) if [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS, Errno::INVAL].contains(&e) => {
+                        CAPABILITY.store(UNSUPPORTED, Ordering::Relaxed);
+                        None
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if let Some(moved) = moved {
+                    if capability == UNKNOWN {
+                        CAPABILITY.store(SUPPORTED, Ordering::Relaxed);
+                    }
+                    if moved {
+                        source.mark_moved();
+                        fori_core::trace::count("odb", "loose-rename");
+                    }
+                    return Ok(moved);
+                }
+            }
+        }
+        source.check(id, Access::Publish)?;
+        match linkat(&source.dir.file, name, parent, leaf, AtFlags::empty()) {
+            Ok(()) => Ok(true),
+            Err(Errno::EXIST) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 #[derive(Default)]
 enum PackUse<H: HashKind> {
     #[default]
@@ -146,6 +220,10 @@ pub struct Transaction<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
     dir: Option<std::sync::Arc<Directory>>,
     pending: std::collections::BTreeMap<Id<H>, Staged>,
+    trees: TreeDrafts<H>,
+    blobs: std::collections::BTreeMap<Id<H>, Vec<u8>>,
+    blob_bytes: usize,
+    tree_presence: Option<super::TreePresence<'a, H>>,
     catalog: Option<std::sync::Arc<super::pack::Snapshot<H>>>,
     touched: Vec<PackUse<H>>,
     reused_loose: std::collections::BTreeSet<Id<H>>,
@@ -170,7 +248,7 @@ impl Directory {
     }
 }
 
-impl<H: HashKind> Transaction<'_, H> {
+impl<'a, H: HashKind> Transaction<'a, H> {
     // A single-object caller may start destructive work as soon as write returns.
     // Keep the public link even if retiring its private name fails.
     fn retire(mut self) -> Result<()> {
@@ -289,12 +367,31 @@ impl<H: HashKind> Transaction<'_, H> {
         self.write_parallel(ObjectKind::Blob, &inputs, object_workers(work.min(inputs.len())))
     }
 
+    /// Keep at most one page of already-owned blob bytes for rename recovery.
+    /// Larger or streaming batches can still recover from their private links.
+    pub fn retain_blob(&mut self, id: Id<H>, data: Vec<u8>) {
+        let bytes = self.blob_bytes.saturating_add(data.capacity());
+        if bytes <= 4 << 20
+            && self.pending.contains_key(&id)
+            && let std::collections::btree_map::Entry::Vacant(slot) = self.blobs.entry(id)
+        {
+            self.blob_bytes = bytes;
+            slot.insert(data);
+        }
+    }
+
     /// The builder needs each tree ID before it builds the parent. Compute all
     /// names first, then stage the compressed bodies with the blob writer.
-    pub fn write_trees(&mut self, trees: &TreeDrafts<H>) -> Result<()> {
+    pub fn write_trees(&mut self, trees: TreeDrafts<H>, presence: super::TreePresence<'a, H>) -> Result<()> {
+        if !presence.same_store(self.store) || self.tree_presence.is_some() {
+            return Err(Error::invalid("tree presence belongs to one batch"));
+        }
         let inputs = trees.0.iter().map(|(id, data)| (data.as_slice(), BatchId::Known(*id))).collect::<Vec<_>>();
         let workers = object_workers(inputs.len().div_ceil(16));
-        self.write_parallel(ObjectKind::Tree, &inputs, workers).map(|_| ())
+        self.write_parallel(ObjectKind::Tree, &inputs, workers)?;
+        self.trees = trees;
+        self.tree_presence = Some(presence);
+        Ok(())
     }
 
     /// Stage precomputed merge or replay objects, checking their supplied IDs.
@@ -433,6 +530,16 @@ impl<H: HashKind> Transaction<'_, H> {
         })
     }
     pub fn commit(self) -> Result<()> {
+        self.commit_with(|_| None)
+    }
+
+    /// Publish while the caller still has the bytes needed to recover a pruned name.
+    pub fn commit_one(self, id: Id<H>, kind: ObjectKind, data: &[u8]) -> Result<()> {
+        self.commit_with(|key| (*key == id).then_some((kind, data)))
+    }
+
+    fn commit_with<'b>(self, recover: impl Fn(&Id<H>) -> Option<(ObjectKind, &'b [u8])> + Sync) -> Result<()> {
+        let _phase = fori_core::trace::region("odb", "publish-loose");
         if let Some(dir) = &self.dir {
             dir.check().map_err(|e| Error::io("check temporary object directory", &dir.path, e))?;
         }
@@ -460,17 +567,34 @@ impl<H: HashKind> Transaction<'_, H> {
                 .map_err(|e| Error::io("flush object batch", barrier.path(), e))?;
             barrier.discard()?;
         }
+        if let Some(presence) = &self.tree_presence {
+            presence.finish()?;
+        }
         let pending = self.pending.iter().collect::<Vec<_>>();
         let groups =
             pending.chunk_by(|(a, _), (b, _)| a.as_bytes().first() == b.as_bytes().first()).collect::<Vec<_>>();
         let store = self.store;
+        let trees = &self.trees.0;
+        let blobs = &self.blobs;
+        let recover = |id: &Id<H>| {
+            trees
+                .get(id)
+                .map(|data| (ObjectKind::Tree, data.as_slice()))
+                .or_else(|| blobs.get(id).map(|data| (ObjectKind::Blob, data.as_slice())))
+                .or_else(|| recover(id))
+        };
         let publish = |groups: &[&[(&Id<H>, &Staged)]]| -> Result<()> {
             for group in groups {
                 let mut fanout = None;
                 let repeated = group.len() > 1;
                 for &(id, source) in *group {
                     let dest = loose_path(&store.root, id);
-                    store.publish_in(id, source, &dest, true, repeated.then_some(&mut fanout))?;
+                    let mode = if recover(id).is_some() {
+                        Publish::Move { freshen: true }
+                    } else {
+                        Publish::Link { freshen: true }
+                    };
+                    store.publish_in(id, source, &dest, mode, repeated.then_some(&mut fanout))?;
                 }
             }
             Ok(())
@@ -495,12 +619,20 @@ impl<H: HashKind> Transaction<'_, H> {
                 Ok(())
             })?;
         }
-        // A peer can prune earlier names while we link later ones. Check the
-        // whole batch while its synced private files can still be relinked.
+        // A peer can prune an earlier name during the batch. Recover from
+        // the retained bytes after a move, or relink the original draft.
         for (id, source) in &self.pending {
-            let dest = loose_path(&self.store.root, id);
+            let dest = loose_path(&store.root, id);
             if !dest.try_exists().map_err(|e| Error::io("stat", &dest, e))? {
-                self.store.publish_pending(id, source, &dest, true)?;
+                if source.moved() {
+                    let (kind, data) = recover(id).ok_or_else(|| id.missing())?;
+                    if hash_object(kind, data)? != *id {
+                        return Err(Error::corrupt("loose object recovery ID mismatch"));
+                    }
+                    store.encode(kind, data, *id, &dest, None, None)?;
+                } else {
+                    store.publish_pending(id, source, &dest, true)?;
+                }
             }
         }
         for id in &self.reused_loose {
@@ -517,6 +649,10 @@ impl<H: HashKind> ObjectStore<H> {
             store: self,
             dir: None,
             pending: Default::default(),
+            trees: Default::default(),
+            blobs: Default::default(),
+            blob_bytes: 0,
+            tree_presence: None,
             catalog: None,
             touched: Vec::new(),
             reused_loose: Default::default(),
@@ -546,14 +682,14 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(self.dirs().any(|root| touch_loose(&loose_path(root, id))))
     }
     fn publish_pending(&self, id: &Id<H>, source: &Staged, dest: &Path, freshen: bool) -> Result<bool> {
-        self.publish_in(id, source, dest, freshen, None)
+        self.publish_in(id, source, dest, Publish::Link { freshen }, None)
     }
     fn publish_in(
         &self,
         id: &Id<H>,
         source: &Staged,
         dest: &Path,
-        freshen: bool,
+        mode: Publish,
         cached: Option<&mut Option<(fs::File, u64, u64)>>,
     ) -> Result<bool> {
         let dir = dest.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
@@ -580,19 +716,17 @@ impl<H: HashKind> ObjectStore<H> {
                 &fresh
             };
             fori_core::check_interrupt();
-            source.check(id, Access::Publish)?;
-            match linkat(&source.dir.file, source.name()?, parent, leaf, AtFlags::empty()) {
-                Ok(()) => Ok(true),
-                Err(rustix::io::Errno::EXIST) => {
+            match mode.install(id, source, parent, leaf)? {
+                true => Ok(true),
+                false => {
                     let file = loose_file(parent, leaf)?;
                     super::loose::decode(io::BufReader::new(&file), dest, id, Some(&mut io::sink()))
                         .map_err(io::Error::other)?;
-                    if freshen {
+                    if mode.freshen() {
                         renew(&file)?;
                     }
                     Ok(false)
                 }
-                Err(e) => Err(e.into()),
             }
         };
         let mut result = publish(cached);
