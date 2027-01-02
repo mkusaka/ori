@@ -2,6 +2,7 @@
 """Deterministic Git differential for revision/path operands; JSONL lists differences."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -228,7 +229,7 @@ def receipt(root):
     result = {}
     for base, dirs, files in os.walk(root):
         rel = Path(base).relative_to(root)
-        admin = root.name.startswith('bare') or '.git' in rel.parts
+        admin = root.name.startswith('bare') or any(part in ('.git', 'peer.git') for part in rel.parts)
         if admin:
             dirs[:] = [d for d in dirs if d not in ('objects', 'hooks', 'rr-cache')]
         if not admin:
@@ -345,7 +346,7 @@ def quick_cases(seed_value):
     return result
 
 
-def compare(item, worker, fixture, binaries, originals):
+def compare(item, worker, fixture, binaries, originals, invoke=None):
     site, cmd, write, operands = item
     template = fixture / ('pair' if site in ('main', 'subdir', 'linked') else site)
     ran = []
@@ -357,7 +358,7 @@ def compare(item, worker, fixture, binaries, originals):
         where = root / ('linked' if site == 'linked' else 'normal') if template.name == 'pair' else root
         if site == 'subdir':
             where /= 'd'
-        p = run(exe, where, (*cmd, *operands))
+        p = run(exe, where, (*cmd, *operands)) if invoke is None else invoke(exe, root, where, (*cmd, *operands))
         after = receipt(root)
         state = {}
         if before != after:
@@ -367,8 +368,9 @@ def compare(item, worker, fixture, binaries, originals):
                 if Path(name).name == 'index' and isinstance(val, bytes):
                     index = root / name
                     index_env = dict(ENV, GIT_INDEX_FILE=str(index))
-                    rows = subprocess.run([binaries[0], 'ls-files', '-svz'], cwd=where, env=index_env,
-                                          capture_output=True, timeout=10)
+                    observer = index.parent.parent if index.parent.name == '.git' else where.parent if site == 'subdir' else where
+                    rows = subprocess.run([binaries[0], 'ls-files', '--full-name', '-svz'], cwd=observer,
+                                          env=index_env, capture_output=True, timeout=10)
                     if rows.returncode:
                         val = ('unreadable-index', rows.returncode)
                     else:
@@ -376,23 +378,28 @@ def compare(item, worker, fixture, binaries, originals):
                         if name in before:
                             # Ignore metadata-only refreshes, using the untouched seed index.
                             baseline = dict(index_env, GIT_INDEX_FILE=str(template / name))
-                            old = subprocess.run([binaries[0], 'ls-files', '-svz'], cwd=where, env=baseline,
-                                                 capture_output=True, timeout=10)
+                            old = subprocess.run([binaries[0], 'ls-files', '--full-name', '-svz'], cwd=observer,
+                                                 env=baseline, capture_output=True, timeout=10)
                             if old.returncode == 0 and old.stdout == val:
                                 continue
                 state[name] = repr(val)
         if write or before != after:
             shutil.rmtree(root)
         ran.append((p, error_class(p), state))
-    (a, ac, sa), (b, bc, sb) = ran
-    kind = [k for k, x, y in zip(('exit', 'stdout', 'class', 'state'),
-                                (a.returncode, a.stdout, ac, sa), (b.returncode, b.stdout, bc, sb)) if x != y]
-    if kind:
-        render = lambda raw: raw[:220].decode(errors='backslashreplace')
-        return dict(site=site, command=cmd, operands=operands, kind=kind, code=[a.returncode, b.returncode],
-                    error=[ac, bc], stderr=[render(a.stderr), render(b.stderr)], stdout=[render(a.stdout), render(b.stdout)],
-                    state=[sorted(sa), sorted(sb)])
-    return None
+    a, ac, sa = ran[0]
+    results = []
+    for b, bc, sb in ran[1:]:
+        kind = [k for k, x, y in zip(('exit', 'stdout', 'class', 'state'),
+                                    (a.returncode, a.stdout, ac, sa), (b.returncode, b.stdout, bc, sb)) if x != y]
+        if kind:
+            render = lambda raw: raw[:220].decode(errors='backslashreplace')
+            results.append(dict(site=site, command=cmd, operands=operands, kind=kind, code=[a.returncode, b.returncode],
+                                error=[ac, bc], stderr=[render(a.stderr), render(b.stderr)],
+                                stdout=[render(a.stdout), render(b.stdout)], state=[sorted(sa), sorted(sb)],
+                                refused=b'not supported by fori' in b.stderr))
+        else:
+            results.append(None)
+    return results
 
 
 def main():
@@ -404,39 +411,65 @@ def main():
     p.add_argument('--quick', action='store_true')
     p.add_argument('--command', default='')
     p.add_argument('--site', choices=SITES)
+    p.add_argument('--recheck', type=Path, help='rerun the case tuples from a prior JSONL result')
+    p.add_argument('--baseline', type=lambda s: Path(s).resolve())
+    p.add_argument('--baseline-json', type=Path)
     p.add_argument('--json', type=Path)
     p.add_argument('--self-check', action='store_true', help='also require equality in the selected cases')
     a = p.parse_args()
-    all_cases = [c for c in cases(a.seed, a.quick) if ' '.join(c[1]).startswith(a.command) and c[0] == (a.site or c[0])]
-    assert all_cases and (a.quick or a.command or a.site or len(set(all_cases)) >= 20000)
+    if bool(a.baseline) != bool(a.baseline_json):
+        p.error('--baseline and --baseline-json must be supplied together')
+    selection = None
+    if a.recheck:
+        with a.recheck.open() as stream:
+            selection = {(row['site'], tuple(row['command']), tuple(row['operands']))
+                         for row in map(json.loads, stream)}
+    all_cases = [c for c in cases(a.seed, a.quick) if ' '.join(c[1]).startswith(a.command)
+                 and c[0] == (a.site or c[0]) and (selection is None or (c[0], c[1], c[3]) in selection)]
+    assert all_cases and (a.quick or a.command or a.site or a.recheck or len(set(all_cases)) >= 20000)
+    return sweep(a, all_cases)
+
+
+def sweep(a, all_cases, *, prepare=seed, invoke=None):
     assert not a.quick or len(all_cases) <= 100
     # Each worker owns its copies. Process bounded batches in stable order.
     with tempfile.TemporaryDirectory(prefix='fori-operands-') as d, ThreadPoolExecutor(a.jobs) as pool:
         root = Path(d).resolve()
-        fixture = root / 'seed'; fixture.mkdir(); seed(a.upstream, fixture)
+        fixture = root / 'seed'; fixture.mkdir(); prepare(a.upstream, fixture)
         originals = {p.name: receipt(p) for p in fixture.iterdir()}
         workers = [root / f'worker-{i}' for i in range(a.jobs)]
         for w in workers:
             w.mkdir()
-        n = bad = 0
-        with (a.json.open('w') if a.json else open(os.devnull, 'w')) as out:
+        bins = (a.upstream, a.fori)
+        outputs = [a.json or Path(os.devnull)]
+        if getattr(a, 'baseline', None):
+            bins += (a.baseline,)
+            outputs.append(a.baseline_json)
+        n, bad = 0, [0] * len(outputs)
+        def summary():
+            suffix = f', baseline {bad[1]}' if len(bad) > 1 else ''
+            print(f'{n} cases, {bad[0]} differences{suffix}', flush=True)
+        with ExitStack() as stack:
+            files = [stack.enter_context(path.open('w')) for path in outputs]
             for i in range(0, len(all_cases), 96):
                 batch = all_cases[i:i + 96]
                 def shard(j):
-                    return [compare(c, workers[j], fixture, (a.upstream, a.fori), originals) for c in batch[j::a.jobs]]
+                    return [compare(c, workers[j], fixture, bins, originals, invoke) for c in batch[j::a.jobs]]
                 results = list(pool.map(shard, range(a.jobs)))
                 for j in range(len(batch)):
-                    if row := results[j % a.jobs][j // a.jobs]:
-                        bad += 1
-                        print(json.dumps(row), file=out)
-                        if a.quick:
-                            print(json.dumps(row))
+                    for arm, row in enumerate(results[j % a.jobs][j // a.jobs]):
+                        if row is not None:
+                            bad[arm] += 1
+                            print(json.dumps(row), file=files[arm])
+                            if a.quick and arm == 0:
+                                print(json.dumps(row))
                 n += len(batch)
-                out.flush()
+                for f in files:
+                    f.flush()
                 if n % 960 == 0:
-                    print(f'{n} cases, {bad} differences', flush=True)
-    print(f'{n} cases, {bad} differences', flush=True)
-    return int((a.self_check or a.quick) and bad > 0)
+                    summary()
+    summary()
+    return int((a.self_check or a.quick) and bad[0] > 0)
 
 
 if __name__ == '__main__':

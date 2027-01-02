@@ -126,6 +126,36 @@ pub(super) fn long_option(arg: &[u8], names: &[&'static [u8]]) -> Result<Option<
     Ok(Some((found, !negative)))
 }
 
+/// Expand an unambiguous long spelling without consuming its value. Parsers
+/// call this only while reading flags, never on a detached value or path.
+pub(super) fn long_spelling<'a>(word: &'a [u8], names: &[&'static [u8]]) -> Result<(&'a [u8], Option<&'a [u8]>)> {
+    if !word.starts_with(b"--") || word == b"--" || word == b"--end-of-options" {
+        return Ok((word, None));
+    }
+    let mut pieces = word.splitn(2, |&b| b == b'=');
+    let name = pieces.next().unwrap_or(word);
+    let value = pieces.next();
+    if names.contains(&name) {
+        return Ok((name, value));
+    }
+    let mut matching = names.iter().copied().filter(|key| key.starts_with(name));
+    let corrected = match (matching.next(), matching.next()) {
+        (Some(key), None) => {
+            if let Some(flag) = std::env::var_os("GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS")
+                && fori_repo::config_boolean(Some(flag.as_bytes()))?
+            {
+                return Err(Error::invalid(format!(
+                    "disallowed abbreviated or ambiguous option '{}'",
+                    String::from_utf8_lossy(name.strip_prefix(b"--").unwrap_or(name))
+                )));
+            }
+            key
+        }
+        _ => name,
+    };
+    Ok((corrected, value))
+}
+
 pub(super) fn documentation_dir(kind: &[u8]) -> Result<std::path::PathBuf> {
     let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
     let dir = exe.parent().ok_or_else(|| Error::invalid("missing executable directory"))?;

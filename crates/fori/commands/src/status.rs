@@ -202,8 +202,26 @@ fn report(
     let mut ahead_behind = None;
     let mut paths = Vec::new();
     let mut literal = false;
+    const LONG: &[&[u8]] = &[
+        b"--short",
+        b"--long",
+        b"--porcelain",
+        b"--null",
+        b"--verbose",
+        b"--ignored",
+        b"--column",
+        b"--show-stash",
+        b"--ahead-behind",
+        b"--renames",
+        b"--find-renames",
+        b"--branch",
+        b"--untracked-files",
+        b"--ignore-submodules",
+    ];
     for arg in args {
-        match arg.as_bytes() {
+        let raw = arg.as_bytes();
+        let (word, value) = if literal { (raw, None) } else { crate::options::long_spelling(raw, LONG)? };
+        match word {
             word if word.starts_with(b"/") => {
                 let path = std::path::Path::new(arg)
                     .strip_prefix(ctx.root()?)
@@ -214,8 +232,27 @@ fn report(
             }
             word if literal || !word.starts_with(b"-") || word == b"-" => paths.push(arg.clone()),
             b"--" | b"--end-of-options" => literal = true,
-            b"--porcelain" | b"--porcelain=v1" | b"--porcelain=1" => layout = Some(Layout::V1),
-            b"--porcelain=v2" | b"--porcelain=2" => layout = Some(Layout::V2),
+            b"--porcelain" => {
+                layout = Some(match value {
+                    None | Some(b"v1" | b"1") => Layout::V1,
+                    Some(b"v2" | b"2") => Layout::V2,
+                    Some(v) => {
+                        return Err(Error::invalid(format!(
+                            "unsupported porcelain version '{}'",
+                            String::from_utf8_lossy(v)
+                        )));
+                    }
+                });
+            }
+            flag if value.is_some()
+                && LONG.contains(&flag)
+                && !matches!(
+                    flag,
+                    b"--ignored" | b"--column" | b"--find-renames" | b"--untracked-files" | b"--ignore-submodules"
+                ) =>
+            {
+                return crate::options::no_value(flag.strip_prefix(b"--").unwrap_or(flag), true);
+            }
             b"--short" => layout = Some(Layout::Short),
             b"--long" => layout = Some(Layout::Long),
             b"--no-short" | b"--no-long" | b"--no-porcelain" => layout = Some(Layout::Default),
@@ -223,30 +260,23 @@ fn report(
             b"--no-null" => opts.nul = false,
             b"--verbose" => opts.verbose = opts.verbose.saturating_add(1),
             b"--no-verbose" => opts.verbose = 0,
-            b"--ignored" => ignored = Some(b"traditional".as_slice()),
+            b"--ignored" => ignored = Some(value.unwrap_or(b"traditional")),
             b"--no-ignored" => ignored = None,
-            value if let Some(mode) = value.strip_prefix(b"--ignored=") => ignored = Some(mode),
-            b"--column" => opts.columns.parse(b"always", true)?,
+            b"--column" => opts.columns.parse(value.unwrap_or(b"always"), true)?,
             b"--no-column" => opts.columns.parse(b"never", true)?,
-            flag if flag.starts_with(b"--column=") => {
-                opts.columns.parse(flag.strip_prefix(b"--column=").unwrap_or_default(), true)?
-            }
             b"--show-stash" => opts.stash = true,
             b"--no-show-stash" => opts.stash = false,
             b"--ahead-behind" => ahead_behind = Some(true),
             b"--no-ahead-behind" => ahead_behind = Some(false),
             b"--no-renames" => opts.renames.mode = crate::diff_tree::options::Detection::Off,
             b"--renames" => opts.renames.mode = crate::diff_tree::options::Detection::Renames,
-            b"--find-renames" => rename_score = Some(b"".as_slice()),
-            flag if let Some(score) = flag.strip_prefix(b"--find-renames=") => rename_score = Some(score),
+            b"--find-renames" => rename_score = Some(value.unwrap_or_default()),
             b"--branch" => branch = Some(true),
             b"--no-branch" => branch = Some(false),
-            b"--untracked-files" => untracked_mode = Some(b"all".as_slice()),
+            b"--untracked-files" => untracked_mode = Some(value.unwrap_or(b"all")),
             b"--no-untracked-files" => untracked_mode = None,
-            value if let Some(mode) = value.strip_prefix(b"--untracked-files=") => untracked_mode = Some(mode),
-            b"--ignore-submodules" => ignore = Some(b"all".as_slice()),
+            b"--ignore-submodules" => ignore = Some(value.unwrap_or(b"all")),
             b"--no-ignore-submodules" => ignore = None,
-            value if let Some(mode) = value.strip_prefix(b"--ignore-submodules=") => ignore = Some(mode),
             [b'-', flags @ ..] if !flags.starts_with(b"-") => {
                 for (i, flag) in flags.iter().enumerate() {
                     let rest = &flags[i + 1..];
@@ -266,12 +296,6 @@ fn report(
                         _ => return Err(Error::unsupported("status option")),
                     }
                 }
-            }
-            value if let Some(version) = value.strip_prefix(b"--porcelain=") => {
-                return Err(Error::invalid(format!(
-                    "unsupported porcelain version '{}'",
-                    String::from_utf8_lossy(version)
-                )));
             }
             _ => return Err(Error::unsupported("status option")),
         }

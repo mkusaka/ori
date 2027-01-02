@@ -43,29 +43,71 @@ struct Options {
     with_tree: Option<OsString>,
 }
 
+const LONG: &[&[u8]] = &[
+    b"--cached",
+    b"--deleted",
+    b"--modified",
+    b"--others",
+    b"--ignored",
+    b"--stage",
+    b"--directory",
+    b"--no-empty-directory",
+    b"--unmerged",
+    b"--killed",
+    b"--resolve-undo",
+    b"--exclude",
+    b"--exclude-from",
+    b"--exclude-per-directory",
+    b"--exclude-standard",
+    b"--full-name",
+    b"--recurse-submodules",
+    b"--error-unmatch",
+    b"--with-tree",
+    b"--abbrev",
+    b"--debug",
+    b"--deduplicate",
+    b"--eol",
+    b"--sparse",
+    b"--format",
+];
+
 impl Options {
     fn parse(args: &[OsString]) -> Result<Self> {
         let mut opts = Self::default();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
-            let bytes = arg.as_bytes();
+            let raw = arg.as_bytes();
+            let (name, value) = crate::options::long_spelling(raw, LONG)?;
+            let rewritten;
+            let bytes = if name == raw || raw.starts_with(name) {
+                raw
+            } else if let Some(value) = value {
+                rewritten = [name, b"=", value].concat();
+                &rewritten
+            } else {
+                name
+            };
             match bytes {
-                b"--" => {
+                b"--" | b"--end-of-options" => {
                     opts.paths.extend(args.cloned());
                     break;
                 }
-                b"--cached" => opts.cached = true,
+                b"--cached" | b"--no-cached" => opts.cached = bytes == b"--cached",
                 b"--eol" | b"--no-eol" => opts.eol = bytes == b"--eol",
                 b"--debug" | b"--no-debug" => opts.debug = bytes == b"--debug",
                 b"--recurse-submodules" => opts.recurse = true,
                 b"--no-recurse-submodules" => opts.recurse = false,
-                b"--deleted" => opts.deleted = true,
-                b"--modified" => opts.modified = true,
-                b"--others" => opts.others = true,
-                b"--killed" => opts.killed = true,
+                b"--deleted" | b"--no-deleted" => opts.deleted = bytes == b"--deleted",
+                b"--modified" | b"--no-modified" => opts.modified = bytes == b"--modified",
+                b"--others" | b"--no-others" => opts.others = bytes == b"--others",
+                b"--killed" | b"--no-killed" => opts.killed = bytes == b"--killed",
                 b"--deduplicate" | b"--no-deduplicate" => opts.deduplicate = bytes == b"--deduplicate",
-                b"--ignored" => opts.ignored = true,
+                b"--ignored" | b"--no-ignored" => opts.ignored = bytes == b"--ignored",
                 b"--exclude-per-directory=.gitignore" => opts.per_directory = true,
+                b"--exclude-per-directory" if args.as_slice().first().is_some_and(|arg| arg == ".gitignore") => {
+                    args.next();
+                    opts.per_directory = true;
+                }
                 b"--exclude" | b"-x" => {
                     opts.excludes.push(args.next().ok_or_else(|| Error::invalid("missing exclude pattern"))?.clone())
                 }
@@ -76,26 +118,26 @@ impl Options {
                 b"--no-directory" => opts.directory = false,
                 b"--no-empty-directory" => opts.no_empty_directory = true,
                 b"--empty-directory" => opts.no_empty_directory = false,
-                b"--stage" => opts.stage = true,
+                b"--stage" | b"--no-stage" => opts.stage = bytes == b"--stage",
                 b"--resolve-undo" => opts.undo = true,
                 b"--no-resolve-undo" => opts.undo = false,
-                b"--unmerged" => opts.unmerged = true,
-                b"--exclude-standard" => opts.exclude = true,
+                b"--unmerged" | b"--no-unmerged" => opts.unmerged = bytes == b"--unmerged",
+                b"--exclude-standard" | b"--no-exclude-standard" => opts.exclude = bytes == b"--exclude-standard",
                 b"--exclude-from" => {
                     opts.exclude_files.push(args.next().ok_or_else(|| Error::invalid("missing exclude file"))?.clone())
                 }
                 _ if let Some(file) = bytes.strip_prefix(b"--exclude-from=") => {
                     opts.exclude_files.push(std::ffi::OsStr::from_bytes(file).into())
                 }
-                b"--error-unmatch" => opts.error_unmatch = true,
-                b"--full-name" => opts.full = true,
+                b"--error-unmatch" | b"--no-error-unmatch" => opts.error_unmatch = bytes == b"--error-unmatch",
+                b"--full-name" | b"--no-full-name" => opts.full = bytes == b"--full-name",
                 b"--with-tree" => {
                     opts.with_tree = Some(args.next().ok_or_else(|| Error::invalid("missing tree-ish"))?.clone());
                 }
                 _ if let Some(tree) = bytes.strip_prefix(b"--with-tree=") => {
                     opts.with_tree = Some(std::ffi::OsStr::from_bytes(tree).into());
                 }
-                b"--sparse" => opts.sparse = true,
+                b"--sparse" | b"--no-sparse" => opts.sparse = bytes == b"--sparse",
                 b"--abbrev" => opts.abbrev = Some(None),
                 b"--no-abbrev" => opts.abbrev = None,
                 b"--format" => {
@@ -174,7 +216,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if opts.error_unmatch {
             return Err(Error::invalid("ls-files --recurse-submodules does not support --error-unmatch"));
         }
-        if opts.format.is_some() || opts.abbrev.is_some() || opts.exclude || !opts.exclude_files.is_empty() {
+        if opts.format.is_some() || opts.abbrev.is_some() || !opts.exclude_files.is_empty() {
             return Err(Error::unsupported("recursive ls-files format or exclusions"));
         }
     }

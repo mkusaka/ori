@@ -6,13 +6,12 @@ impl Update {
         let layout = &ctx.repo.layout;
         let mut config = Vec::new();
         if !ctx.repo.config.boolean("extensions.worktreeconfig", false)? {
-            if ctx.repo.config.raw("core.worktree").is_some()
-                || ctx.repo.config.boolean("core.bare", false)?
-                || layout.git_dir != layout.common_dir
-            {
+            if ctx.repo.config.raw("core.worktree").is_some() || ctx.repo.config.boolean("core.bare", false)? {
                 return Err(Error::unsupported("worktree config migration"));
             }
-            config.push(File::config(layout.common_dir.join("config"), &[(b"extensions.worktreeConfig", true)])?);
+            let common = File::config(layout.common_dir.join("config"), &[(b"extensions.worktreeConfig", true)])?;
+            common.check_worktree_extension()?;
+            config.push(common);
         }
         let mut pairs =
             vec![(b"core.sparseCheckout".as_slice(), enabled), (b"core.sparseCheckoutCone", enabled && cone)];

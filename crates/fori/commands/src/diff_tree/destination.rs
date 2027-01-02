@@ -179,11 +179,17 @@ impl Destination {
             .enumerate()
             .filter_map(|(i, arg)| arg.as_bytes().strip_prefix(b"--output=").map(|name| (i, name)));
         let Some((index, name)) = outputs.next() else { return Ok((Cow::Borrowed(args), None)) };
-        if outputs.next().is_some() {
-            return Err(Error::unsupported("multiple diff output files"));
+        let mut indexes = vec![index];
+        for (i, other) in outputs {
+            if other != name {
+                return Err(Error::unsupported("multiple diff output files"));
+            }
+            indexes.push(i);
         }
         let mut filtered = args.to_vec();
-        filtered.remove(index);
+        for i in indexes.into_iter().rev() {
+            filtered.remove(i);
+        }
         Ok((Cow::Owned(filtered), Some(Self::prepare(ctx, cwd, name)?)))
     }
 

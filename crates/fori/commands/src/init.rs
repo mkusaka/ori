@@ -179,7 +179,7 @@ pub(super) fn explicit(
         match key {
             b"--" if value.is_none() => parse = false,
             b"--quiet" if value.is_none() => options.quiet = true,
-            b"--bare" if value.is_none() => options.bare = true,
+            b"--bare" | b"--no-bare" if value.is_none() => options.bare = key == b"--bare",
             b"--shared" => options.shared = Some(value.unwrap_or(b"group")),
             b"--initial-branch" => options.branch = Some(required()?),
             b"--object-format" => options.hash = Some(hash(required()?)?),

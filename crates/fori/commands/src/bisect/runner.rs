@@ -80,7 +80,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<
         return Err(unsupported());
     }
     let raw = file(ctx, "BISECT_TERMS")?;
-    let terms = session::Session::parse(b"next", &[], &raw)?;
+    let terms = session::Session::parse(b"next", &[], &raw, |_| Ok(false))?;
     let refs = refs::store::<H>(ctx)?;
     let prefix = format!("refs/bisect/{}-", terms.good);
     let mut good = Vec::new();

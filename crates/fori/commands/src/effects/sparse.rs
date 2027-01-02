@@ -37,6 +37,17 @@ impl File {
         Ok(Self { path, before, original, after })
     }
 
+    pub(crate) fn check_worktree_extension(&self) -> Result<()> {
+        let mut config = fori_repo::Config::default();
+        if let Some(before) = &self.before {
+            config.parse(fori_repo::Source { scope: fori_repo::Scope::Local, file: None }, before)?;
+        }
+        if config.raw("core.worktree").is_some() || config.boolean("core.bare", false)? {
+            return Err(Error::unsupported("worktree config migration"));
+        }
+        Ok(())
+    }
+
     fn check(&self) -> Result<()> {
         if let (Some(meta), Some(bytes)) = (&self.original, &self.before) {
             verify_file(&self.path, meta, bytes)?;

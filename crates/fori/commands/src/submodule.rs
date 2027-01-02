@@ -63,7 +63,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, mut args: &[OsString]) -> Result<ExitSt
 }
 
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], quiet: bool, cached: bool, helper: bool) -> Result<ExitStatus> {
-    if !ctx.cwd.starts_with(ctx.root()?) {
+    let root = if helper { Some(ctx.root()?) } else { ctx.repo.layout.worktree.as_deref() };
+    if !root.is_some_and(|root| ctx.cwd.starts_with(root)) {
         eprintln!("fatal: git-submodule cannot be used without a working tree.");
         return Ok(ExitStatus::Failure);
     }

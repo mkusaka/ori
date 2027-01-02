@@ -39,17 +39,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let arg = arg.as_bytes();
         if !literal && arg.starts_with(b"-") {
             match arg {
-                b"--" => literal = true,
-                b"--empty" => empty = true,
+                b"--" | b"--end-of-options" => literal = true,
+                b"--empty" | b"--no-empty" => empty = arg == b"--empty",
+                b"--quiet" | b"--no-quiet" | b"-q" => (),
                 value if value.starts_with(b"--prefix=") && opts.prefix.is_none() => {
                     opts.prefix = value.strip_prefix(b"--prefix=")
                 }
                 b"--no-recurse-submodules" => recurse = false,
                 b"--recurse-submodules" => recurse = true,
-                b"--reset" => opts.reset = true,
+                b"--reset" | b"--no-reset" => opts.reset = arg == b"--reset",
                 b"-i" => index_only = true,
                 b"-m" => opts.merge = true,
-                b"--aggressive" => opts.aggressive = true,
+                b"--aggressive" | b"--no-aggressive" => opts.aggressive = arg == b"--aggressive",
                 b"-u" => opts.update = true,
                 b"-mu" | b"-um" => {
                     opts.update = true;
@@ -59,7 +60,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     opts.merge = true;
                     index_only = true;
                 }
-                b"--dry-run" | b"-n" => opts.dry_run = true,
+                b"--dry-run" | b"--no-dry-run" | b"-n" => opts.dry_run = arg != b"--no-dry-run",
                 _ => return Err(Error::unsupported("read-tree option")),
             }
         } else if let Some(previous) = opts.tree.replace(arg) {

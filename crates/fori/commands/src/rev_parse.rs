@@ -814,7 +814,11 @@ pub(super) fn is_filename(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> Resu
 /// After command-specific options have been parsed, a path can start an
 /// implicit `--` list only if the same operand did not resolve as a revision.
 pub(super) fn implicit_path(ctx: &Context<'_>, arg: &[u8]) -> Result<bool> {
-    if arg.starts_with(b"-") || !is_path(ctx, arg, false) {
+    implicit_path_at(ctx, arg, false)
+}
+
+pub(super) fn implicit_path_at(ctx: &Context<'_>, arg: &[u8], root: bool) -> Result<bool> {
+    if arg.starts_with(b"-") || !is_path(ctx, arg, root) {
         return Ok(false);
     }
     if arg.is_empty() || arg == b".." {
@@ -833,7 +837,7 @@ pub(super) fn implicit_path(ctx: &Context<'_>, arg: &[u8]) -> Result<bool> {
     if range || resolves(name)? {
         if ctx.repo.layout.worktree.is_some()
             && !ctx.cwd.starts_with(&ctx.repo.layout.git_dir)
-            && is_filename(ctx, arg, false)?
+            && is_filename(ctx, arg, root)?
         {
             return Err(revision::ambiguous_argument(arg, "both revision and filename"));
         }
@@ -843,6 +847,14 @@ pub(super) fn implicit_path(ctx: &Context<'_>, arg: &[u8]) -> Result<bool> {
 }
 
 pub(super) fn verify_paths<'a>(ctx: &Context<'_>, paths: impl IntoIterator<Item = &'a [u8]>) -> Result<()> {
+    verify_paths_at(ctx, paths, false)
+}
+
+pub(super) fn verify_paths_at<'a>(
+    ctx: &Context<'_>,
+    paths: impl IntoIterator<Item = &'a [u8]>,
+    root: bool,
+) -> Result<()> {
     for path in paths {
         if path.starts_with(b"-") {
             return Err(Error::invalid(format!(
@@ -850,7 +862,7 @@ pub(super) fn verify_paths<'a>(ctx: &Context<'_>, paths: impl IntoIterator<Item 
                 String::from_utf8_lossy(path)
             )));
         }
-        if !is_path(ctx, path, false) {
+        if !is_path(ctx, path, root) {
             return Err(missing_path(std::ffi::OsStr::from_bytes(path)));
         }
     }

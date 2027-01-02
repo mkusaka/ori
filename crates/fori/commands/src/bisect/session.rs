@@ -41,10 +41,16 @@ pub(super) struct Session<'a> {
     pub reset: Option<Reset>,
     pub write_terms: bool,
     pub revisions: Vec<&'a [u8]>,
+    pub paths: usize,
 }
 
 impl<'a> Session<'a> {
-    pub(super) fn parse(command: &[u8], args: &[&'a [u8]], terms: &'a [u8]) -> Result<Self> {
+    pub(super) fn parse(
+        command: &[u8],
+        args: &[&'a [u8]],
+        terms: &'a [u8],
+        mut revision: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<Self> {
         let mut session = Self {
             bad: "bad",
             good: "good",
@@ -53,23 +59,30 @@ impl<'a> Session<'a> {
             reset: None,
             write_terms: false,
             revisions: Vec::new(),
+            paths: args.len(),
         };
         if command == b"start" {
-            let mut iter = args.iter().copied();
-            while let Some(arg) = iter.next() {
+            let mut iter = args.iter().copied().enumerate();
+            while let Some((i, arg)) = iter.next() {
                 match arg {
                     b"--no-checkout" => session.no_checkout = true,
                     b"--first-parent" => session.first_parent = true,
                     _ if arg == b"--reset-when-found" || arg.starts_with(b"--reset-when-found=") => {
                         session.reset = Reset::option(arg)?;
                     }
-                    b"--" if iter.len() == 0 => break,
-                    _ if arg.starts_with(b"--term-") => {
+                    b"--" => {
+                        session.paths = i;
+                        break;
+                    }
+                    _ if [b"--term-good".as_slice(), b"--term-bad", b"--term-old", b"--term-new"]
+                        .iter()
+                        .any(|term| arg == *term || arg.strip_prefix(*term).is_some_and(|s| s.starts_with(b"="))) =>
+                    {
                         let mut option = arg.splitn(2, |&b| b == b'=');
                         let key = option.next();
                         let value = option
                             .next()
-                            .or_else(|| iter.next())
+                            .or_else(|| iter.next().map(|(_, arg)| arg))
                             .ok_or_else(|| Error::invalid("'' is not a valid term"))?;
                         let term = std::str::from_utf8(value).map_err(|_| unsupported())?;
                         match key {
@@ -79,8 +92,14 @@ impl<'a> Session<'a> {
                         }
                         session.write_terms = true;
                     }
-                    _ if arg.starts_with(b"-") => return Err(unsupported()),
-                    _ => session.revisions.push(arg),
+                    _ if arg.starts_with(b"--") => {
+                        return Err(Error::invalid(format!("unrecognized option: '{}'", String::from_utf8_lossy(arg))));
+                    }
+                    _ if revision(arg)? => session.revisions.push(arg),
+                    _ => {
+                        session.paths = i;
+                        break;
+                    }
                 }
             }
             session.write_terms |= !session.revisions.is_empty();
@@ -147,21 +166,34 @@ mod tests {
 
     #[test]
     fn custom_terms_round_trip() {
-        let s =
-            Session::parse(b"start", &[b"--term-old", b"broken", b"--term-new=fixed", b"--first-parent", b"HEAD"], b"")
-                .unwrap();
+        let s = Session::parse(
+            b"start",
+            &[b"--term-old", b"broken", b"--term-new=fixed", b"--first-parent", b"HEAD"],
+            b"",
+            |_| Ok(true),
+        )
+        .unwrap();
         assert!(s.first_parent && s.write_terms);
         assert_eq!(s.revisions, [b"HEAD".as_slice()]);
-        let resumed = Session::parse(b"fixed", &[], b"fixed\nbroken\n").unwrap();
+        let resumed = Session::parse(b"fixed", &[], b"fixed\nbroken\n", |_| Ok(false)).unwrap();
         assert_eq!((s.bad, s.good), (resumed.bad, resumed.good));
         assert!(!resumed.write_terms);
     }
 
     #[test]
+    fn revisions_end_at_first_path() {
+        let args = [b"HEAD".as_slice(), b"-directory", b"--first-parent"];
+        let session = Session::parse(b"start", &args, b"", |arg| Ok(arg == b"HEAD")).unwrap();
+        assert_eq!(session.revisions, [b"HEAD"]);
+        assert_eq!(session.paths, 1);
+        assert!(!session.first_parent);
+    }
+
+    #[test]
     fn reject_ambiguous_terms() {
         for pair in [b"skip\nold\n".as_slice(), b"good\nbad\n", b"yes\nyes\n", b"a..b\nold\n"] {
-            assert!(Session::parse(b"next", &[], pair).is_err());
+            assert!(Session::parse(b"next", &[], pair, |_| Ok(false)).is_err());
         }
-        assert!(Session::parse(b"new", &[], b"bad\ngood\n").is_err());
+        assert!(Session::parse(b"new", &[], b"bad\ngood\n", |_| Ok(false)).is_err());
     }
 }

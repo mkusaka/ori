@@ -101,6 +101,14 @@ pub(super) fn run(ctx: &Context<'_>, op: Operation, args: &[OsString]) -> Result
                 );
                 return Ok(ExitStatus::Usage);
             }
+            [b'-', b'-', option @ ..] if flags && op == Operation::Set => {
+                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(option));
+                return crate::help::usage_error(b"sparse-checkout");
+            }
+            [b'-', option, ..] if flags && op == Operation::Set => {
+                eprintln!("error: unknown switch `{}'", char::from(*option));
+                return crate::help::usage_error(b"sparse-checkout");
+            }
             path if flags && path.starts_with(b"-") => return Err(Error::unsupported("sparse-checkout option")),
             path if matches!(op, Operation::Set | Operation::Add) => options.paths.push(path),
             _ => return Ok(ExitStatus::Usage),
@@ -165,15 +173,18 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
     if opts.stdin {
         io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read", "stdin", e))?;
     }
-    let reject_file = |update: &mut Update| {
+    let mut validate = |base: &Snapshot<H>| {
+        let result = validate(ctx, base, &opts, cone);
         // Git enables the mode before checking cone operands. No index or
         // patterns write follows a rejected operand.
-        if op == Operation::Set {
-            std::mem::take(update).start()?.publish()?;
+        if op == Operation::Set
+            && result.as_ref().is_err_and(|err| matches!(err.reason(), fori_core::Reason::Invalid(_)))
+        {
+            std::mem::take(&mut update).start()?.publish()?;
         }
-        Ok(())
+        result
     };
-    let mut paths = validate(ctx, &base, &opts, cone, || reject_file(&mut update))?;
+    let mut paths = validate(&base)?;
     // Checking a literal below a collapsed row needs the hidden file names.
     let mut hidden = false;
     if selective && expanded && !opts.skip_checks {
@@ -225,7 +236,7 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
         }
         // A newly included directory may have hidden a file named on the command line.
         if !opts.skip_checks {
-            validate(ctx, &base, &opts, cone, || reject_file(&mut update))?;
+            validate(&base)?;
         }
         base
     } else {
@@ -240,7 +251,6 @@ fn validate<H: HashKind>(
     base: &Snapshot<H>,
     opts: &Options<'_>,
     cone: bool,
-    reject_file: impl FnOnce() -> Result<()>,
 ) -> Result<Vec<Vec<u8>>> {
     let prefix = &ctx.repo.layout.prefix;
     let mut cursor = base.index.cursor();
@@ -249,17 +259,16 @@ fn validate<H: HashKind>(
         if raw.contains(&b'\n') {
             return Err(Error::invalid("newline in sparse pattern"));
         }
-        let name = if cone { revision::prefix_path(prefix, raw.trim_ascii())? } else { raw.to_vec() };
+        let name = if cone && !prefix.is_empty() { revision::prefix_path(prefix, raw)? } else { raw.to_vec() };
         if !opts.skip_checks {
             if !cone && !prefix.is_empty() {
                 return Err(Error::invalid("please run from the toplevel directory in non-cone mode"));
             }
-            if cone && (raw.starts_with(b"/") || name.starts_with(b"!") || name.iter().any(|b| b"*?[]".contains(b))) {
+            if cone && (name.starts_with(b"/") || name.starts_with(b"!") || name.iter().any(|b| b"*?[]".contains(b))) {
                 return Err(Error::invalid("specify directories rather than patterns"));
             }
-            if !name.is_empty() && cursor.get(&name, 0)?.is_some() {
+            if !name.is_empty() && cursor.get(&name, 0)?.is_some_and(|e| e.mode != fori_diff::DIRECTORY) {
                 if cone {
-                    reject_file()?;
                     return Err(Error::invalid(format!(
                         "'{}' is not a directory; to treat it as a directory anyway, rerun with --skip-checks",
                         String::from_utf8_lossy(&name)
@@ -272,7 +281,13 @@ fn validate<H: HashKind>(
                 );
             }
         }
-        paths.push(name);
+        paths.push(if cone {
+            let normalized = revision::prefix_path(b"", name.trim_ascii());
+            normalized
+                .map_err(|_| Error::invalid(format!("could not normalize path {}", String::from_utf8_lossy(&name))))?
+        } else {
+            name
+        });
     }
     Ok(paths)
 }

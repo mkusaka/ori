@@ -51,8 +51,9 @@ pub(super) fn replay<H: HashKind>(ctx: &mut Context<'_>, filename: &[u8]) -> Res
     let words = unquote(raw)?;
     let mut args = vec![b"start".as_slice()];
     args.extend(words.iter().map(Vec::as_slice));
-    let start = session::Session::parse(b"start", args.get(1..).unwrap_or_default(), b"")?;
-    if start.reset.is_some() {
+    let start_args = &args[1..];
+    let start = session::Session::parse(b"start", start_args, b"", |_| Ok(true))?;
+    if start.reset.is_some() || !matches!(&start_args[start.paths..], [] | [b"--"]) {
         return Err(unsupported());
     }
     let mut terms = if start.write_terms { format!("{}\n{}\n", start.bad, start.good) } else { String::new() };
@@ -68,7 +69,7 @@ pub(super) fn replay<H: HashKind>(ctx: &mut Context<'_>, filename: &[u8]) -> Res
     }
     let mut marks = Vec::new();
     for (term, hash) in lines {
-        let parsed = session::Session::parse(term, &[], terms.as_bytes())?;
+        let parsed = session::Session::parse(term, &[], terms.as_bytes(), |_| Ok(false))?;
         let id = Id::<H>::from_hex(hash).ok_or_else(unsupported)?;
         if ranges::commit(ctx, &store, hash)? != id {
             return Err(unsupported());

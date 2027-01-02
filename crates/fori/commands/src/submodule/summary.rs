@@ -231,7 +231,7 @@ impl Summary {
         let mut diagnostics = Vec::new();
         let mut cursor = base.index.cursor();
         for (path, (mut old, index, mut kind)) in links {
-            if !selection.selected(&path)? {
+            if !selection.selected(&path, true)? {
                 continue;
             }
             // diff-index can be index-only for a single path even without --cached.

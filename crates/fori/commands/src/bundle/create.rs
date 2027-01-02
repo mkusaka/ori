@@ -20,9 +20,17 @@ impl<H: HashKind> Selection<H> {
     fn add(&mut self, ctx: &Context<'_>, name: &[u8]) -> Result<()> {
         let rev = revision::resolve::<H>(ctx, name)?;
         self.tips.push(rev.id);
-        if name == b"HEAD" {
+        if name == b"@" {
+            let head = revision::head::<H>(&ctx.repo.layout)?;
+            if head.id != Some(rev.id) {
+                return Err(Error::invalid("HEAD changed during bundle preparation"));
+            }
+            self.refs.push((head.name, rev.id));
+        } else if name == b"HEAD" {
             self.refs.push((name.to_vec(), rev.id));
-        } else if let Some(name) = rev.name {
+        } else if fori_refs::RefName::new(name).is_ok()
+            && let Some(name) = rev.name
+        {
             self.refs.push((name, rev.id));
         }
         Ok(())
@@ -52,15 +60,54 @@ impl<H: HashKind> Selection<H> {
         }
         Ok(())
     }
-    fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Self> {
+    fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Option<Self>> {
         let mut result = Self { refs: Vec::new(), tips: Vec::new(), exclude: Vec::new(), filter: None, shown: None };
         let mut options = fori_history::Options::default();
         let mut stdin = false;
         let mut ignore_missing = false;
         let mut negate = false;
+        let mut literal = false;
+        let explicit = args.iter().any(|arg| arg == "--");
+        let mut paths = Vec::new();
         let mut pending = args.iter().cloned().rev().collect::<Vec<_>>();
         while let Some(arg) = pending.pop() {
-            match arg.as_bytes() {
+            let raw = arg.as_bytes();
+            if raw == b"--" {
+                paths.extend(pending.into_iter().rev());
+                break;
+            }
+            if raw == b"--end-of-options" && !literal {
+                literal = true;
+                continue;
+            }
+            if !explicit && crate::rev_parse::implicit_path_at(ctx, raw, true)? {
+                crate::rev_parse::verify_paths_at(ctx, pending.iter().rev().map(|s| s.as_bytes()), true)?;
+                paths.push(arg);
+                paths.extend(pending.into_iter().rev());
+                break;
+            }
+            let failure = |e| {
+                if !revision::unresolved_operand(&e) {
+                    return e;
+                }
+                if explicit || raw.starts_with(b"^") {
+                    return Error::invalid(format!("bad revision '{}'", arg.to_string_lossy()));
+                }
+                if ranges::object_path(raw)
+                    && let (name, Some(path)) = revision::split_path(raw)
+                    && let Err(err) = crate::rev_parse::diagnose::<H>(ctx, name, path, None)
+                {
+                    return err;
+                }
+                revision::unknown_argument(raw)
+            };
+            if literal && raw.starts_with(b"-") {
+                if explicit {
+                    return Err(Error::invalid(format!("bad revision '{}'", arg.to_string_lossy())));
+                }
+                crate::rev_parse::verify_paths_at(ctx, std::iter::once(raw), true)?;
+            }
+            match raw {
                 b"--objects" => (),
                 b"--not" => negate = !negate,
                 b"--all" | b"--branches" | b"--tags" | b"--stdin" if negate => {
@@ -129,11 +176,14 @@ impl<H: HashKind> Selection<H> {
                         result.heads(ctx, refs.as_ref())?;
                     }
                 }
-                [b'-', ..] => return Err(Error::unsupported("bundle revision option")),
+                [b'-', ..] => {
+                    eprintln!("error: unrecognized argument: {}", arg.to_string_lossy());
+                    return Ok(None);
+                }
                 name if negate && name.windows(2).any(|w| matches!(w, b".." | b"^!")) => {
                     return Err(Error::unsupported("negated bundle range"));
                 }
-                [b'^', name @ ..] if negate => result.add(ctx, name)?,
+                [b'^', name @ ..] if negate => result.add(ctx, name).map_err(failure)?,
                 name if negate || name.starts_with(b"^") => {
                     match revision::resolve::<H>(ctx, name.strip_prefix(b"^").unwrap_or(name)) {
                         Ok(rev) => result.exclude.push(rev.id),
@@ -141,39 +191,62 @@ impl<H: HashKind> Selection<H> {
                             if ignore_missing
                                 && matches!(e.reason(), fori_core::Reason::Invalid(s) if s == "Needed a single revision") =>
                             {}
-                        Err(e) => return Err(e),
+                        Err(e) => return Err(failure(e)),
                     }
                 }
-                spec if let Some(name) = spec.strip_suffix(b"^!") => {
-                    result.add(ctx, name)?;
+                spec if !ranges::object_path(spec)
+                    && let Some(name) = spec.strip_suffix(b"^!").or_else(|| spec.strip_suffix(b"^@")) =>
+                {
                     let store = ctx.objects::<H>()?;
-                    let tip = ranges::commit(ctx, &store, name)?;
+                    let tip = ranges::commit(ctx, &store, name).map_err(failure)?;
                     let mut history = ranges::history(ctx, &store)?;
                     let pos = history.position(tip)?;
+                    let excludes = spec.ends_with(b"!");
+                    if excludes {
+                        result.add(ctx, name).map_err(failure)?;
+                    }
                     for parent in history.get(pos)?.parents.to_vec() {
-                        result.exclude.push(history.id(parent)?);
+                        let id = history.id(parent)?;
+                        if excludes {
+                            result.exclude.push(id);
+                        } else {
+                            result.tips.push(id);
+                            if name == b"HEAD" {
+                                result.refs.push((name.to_vec(), id));
+                            } else if let Some(name) = revision::resolve::<H>(ctx, name)?.name {
+                                result.refs.push((name, id));
+                            }
+                        }
                     }
                 }
-                name if let Some(at) = name.windows(2).position(|p| p == b"..") => {
-                    let (from, tail) = name.split_at(at);
-                    let to = tail.strip_prefix(b"..").ok_or_else(|| Error::invalid("bad bundle range"))?;
-                    if to.starts_with(b".") {
-                        return Err(Error::unsupported("symmetric bundle range"));
+                name if !ranges::object_path(name)
+                    && let Some((from, to, symmetric)) = ranges::dots(name) =>
+                {
+                    let from = if from.is_empty() { b"HEAD" } else { from };
+                    let to = if to.is_empty() { b"HEAD" } else { to };
+                    if symmetric {
+                        let store = ctx.objects::<H>()?;
+                        let a = ranges::commit(ctx, &store, from).map_err(failure)?;
+                        let b = ranges::commit(ctx, &store, to).map_err(failure)?;
+                        result.exclude.extend(ranges::history(ctx, &store)?.merge_bases(a, &[b])?);
+                        result.add(ctx, from).map_err(failure)?;
+                    } else {
+                        result.exclude.push(revision::resolve::<H>(ctx, from).map_err(failure)?.id);
                     }
-                    result.exclude.push(revision::resolve::<H>(ctx, if from.is_empty() { b"HEAD" } else { from })?.id);
-                    result.add(ctx, if to.is_empty() { b"HEAD" } else { to })?;
+                    result.add(ctx, to).map_err(failure)?;
                 }
-                name => result.add(ctx, name)?,
+                name => result.add(ctx, name).map_err(failure)?,
             }
         }
-        if options.max_count.is_some() || options.since.is_some() {
-            result.limit(ctx, options)?;
+        if options.max_count.is_some() || options.since.is_some() || !paths.is_empty() {
+            result.limit(ctx, options, &paths)?;
         }
-        Ok(result)
+        Ok(Some(result))
     }
 
-    fn limit(&mut self, ctx: &Context<'_>, options: fori_history::Options) -> Result<()> {
+    fn limit(&mut self, ctx: &Context<'_>, options: fori_history::Options, paths: &[OsString]) -> Result<()> {
         let store = ctx.objects::<H>()?;
+        let attribute_index;
         let mut history = ranges::history(ctx, &store)?;
         let mut buf = Vec::new();
         let mut peel = |ids: &[Id<H>]| {
@@ -182,6 +255,20 @@ impl<H: HashKind> Selection<H> {
         let tips = peel(&self.tips)?;
         let exclude = peel(&self.exclude)?;
         let since = options.since;
+        if !paths.is_empty() {
+            // Git's bundle walk uses repository-root pathspecs, even when
+            // the destination filename is resolved relative to the caller.
+            let spec = ctx.repo.config.pathspec(b"", paths)?;
+            if spec.needs_attributes() {
+                if ctx.repo.layout.worktree.is_none() {
+                    return Err(Error::unsupported("bundle attribute pathspec without a worktree"));
+                }
+                attribute_index = crate::stage::Snapshot::<H>::read_for_lookup(&ctx.repo.layout.index_file)?;
+                crate::rev_list::filter_attributes(&mut history, &store, spec.into(), &ctx.repo, &attribute_index)?;
+            } else {
+                crate::rev_list::filter_paths(&mut history, &store, spec.into());
+            }
+        }
         let selected = history.excluding(&tips, &exclude, options)?.collect::<Result<Vec<_>>>()?;
         let shown: HashSet<_> = selected.iter().copied().collect();
         // Stop the object walk at the parents just beyond the revision limit.
@@ -211,7 +298,13 @@ impl<H: HashKind> Selection<H> {
             }
             keep.insert(id);
         }
-        self.refs.retain(|(_, id)| keep.contains(id));
+        self.refs.retain(|(name, id)| {
+            let included = keep.contains(id);
+            if !included && !old_tags.contains(id) {
+                eprintln!("warning: ref '{}' is excluded by the rev-list options", String::from_utf8_lossy(name));
+            }
+            included
+        });
         self.tips.retain(|id| !old_tags.contains(id));
         self.shown = Some(keep);
         Ok(())
@@ -229,7 +322,7 @@ pub(super) fn run<H: HashKind>(
         eprintln!("error: unrecognized argument: {}", flag.to_string_lossy());
         return Ok(ExitStatus::Failure);
     }
-    let selection = Selection::<H>::parse(ctx, args)?;
+    let Some(selection) = Selection::<H>::parse(ctx, args)? else { return Ok(ExitStatus::Failure) };
     // Git locks the output before it walks anything.
     let lock = (path != "-").then(|| Lock::take(&ctx.cwd.join(path), FileMode::Normal)).transpose()?;
     let version = version.unwrap_or(if format == Format::Sha1 && selection.filter.is_none() { 2 } else { 3 });

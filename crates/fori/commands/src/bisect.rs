@@ -166,7 +166,9 @@ fn midpoint<H: HashKind>(
     first_parent: bool,
     skipped: &BTreeSet<Id<H>>,
 ) -> Result<Choice<H>> {
-    select(ctx, store, bad, good, fori_history::Options { first_parent, ..Default::default() }, skipped, false)
+    let mut listing = crate::rev_list::Listing::default();
+    listing.walk.first_parent = first_parent;
+    select(ctx, store, bad, good, listing, skipped, false)
 }
 
 fn select<H: HashKind>(
@@ -174,10 +176,11 @@ fn select<H: HashKind>(
     store: &ObjectStore<H>,
     bad: Id<H>,
     good: &[Id<H>],
-    mut options: fori_history::Options,
+    mut listing: crate::rev_list::Listing<'_>,
     skipped: &BTreeSet<Id<H>>,
     checked: bool,
 ) -> Result<Choice<H>> {
+    let index = listing.attribute_index(ctx)?;
     let mut history = ranges::history(ctx, store)?;
     for &id in if checked { &[] } else { good } {
         if !history.is_ancestor(id, bad)? {
@@ -197,10 +200,11 @@ fn select<H: HashKind>(
             break;
         }
     }
-    let first_parent = options.first_parent;
-    let limited = !options.paths.is_empty();
-    options.rewrite_parents = limited;
-    let (ids, edges) = weights::walk(&mut history, &[bad], good, options)?;
+    listing.filter_log(&mut history, store, &ctx.repo, index.as_ref())?;
+    let first_parent = listing.walk.first_parent;
+    let limited = listing.has_paths();
+    listing.walk.rewrite_parents = limited;
+    let (ids, edges) = weights::walk(&mut history, &[bad], good, listing.walk)?;
     if limited && ids.is_empty() {
         return Ok(Choice::NoPaths);
     }
@@ -297,22 +301,65 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         return reset(ctx, &*refs, &old);
     }
     let terms = file(ctx, "BISECT_TERMS")?;
-    let separator = start.then(|| rest.iter().position(|arg| *arg == b"--")).flatten();
-    let (revisions, mut paths) = rest.split_at(separator.unwrap_or(rest.len()));
-    let mut session = match session::Session::parse(command, revisions, &terms) {
+    let separator = start && rest.contains(&b"--".as_slice());
+    let store = ctx.objects::<H>()?;
+    let mut marks = Vec::new();
+    let fatal = |err: &Error| {
+        matches!(err.reason(), fori_core::Reason::Invalid(msg)
+        if msg.starts_with("no upstream configured") || msg.starts_with("relative path syntax"))
+    };
+    let session = match session::Session::parse(command, rest, &terms, |arg| {
+        if arg.is_empty() {
+            return Ok(false);
+        }
+        let spelled;
+        let name = if revision::split_path(arg).1.is_some() {
+            spelled = [arg, b"^{commit}"].concat();
+            &spelled
+        } else {
+            arg
+        };
+        match ranges::commit(ctx, &store, name) {
+            Ok(id) => {
+                marks.push(id);
+                Ok(true)
+            }
+            Err(err)
+                if matches!(err.reason(), fori_core::Reason::Invalid(_)) && !fatal(&err)
+                    || matches!(err.reason(), fori_core::Reason::Unsupported(msg) if msg == "revision suffix") =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }) {
         Ok(session) => session,
         Err(err) if !start && matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
             eprintln!("error: {err}");
             eprintln!("{}\n", crate::help::reserved_usage(b"bisect").ok_or_else(unsupported)?);
             return Ok(ExitStatus::Usage);
         }
+        Err(err) if fatal(&err) => return Err(err),
         Err(err) => return option_error(err),
     };
+    let paths = &rest[session.paths..];
+    if separator
+        && let [first, ..] = paths
+        && *first != b"--"
+    {
+        return Err(Error::invalid(format!(
+            "'{}' does not appear to be a valid revision",
+            String::from_utf8_lossy(first)
+        )));
+    }
     let (bad_term, good_term) = (session.bad, session.good);
     let bad_ref = format!("refs/bisect/{bad_term}").into_bytes();
     let good_prefix = format!("refs/bisect/{good_term}-");
     let first_parent = !restart && ctx.repo.layout.git_dir.join("BISECT_FIRST_PARENT").exists();
     let checkout = if start { ctx.repo.layout.worktree.is_some() && !session.no_checkout } else { head.is_none() };
+    if start && revision::head::<H>(&ctx.repo.layout)?.id.is_none() {
+        return option_error(Error::invalid("bad HEAD - strange symbolic ref"));
+    }
     let saved_reset = file(ctx, "BISECT_RESET_WHEN_FOUND")?;
     let auto = if start || saved_reset.is_empty() {
         session.reset
@@ -347,10 +394,8 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
             return Err(unsupported());
         }
     }
-    let store = ctx.objects::<H>()?;
     let mut log = if start { Vec::new() } else { file(ctx, "BISECT_LOG")? };
-    let mut marks = Vec::new();
-    for (i, &name) in session.revisions.iter().enumerate() {
+    for &name in session.revisions.iter().filter(|_| !start) {
         if name.starts_with(b"-") || command == b"next" || name.iter().any(|&b| matches!(b, b'\'' | b'!' | b'\n')) {
             return Err(unsupported());
         }
@@ -366,16 +411,6 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
                 Ok(id) => marks.push(id),
                 Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
                     let text = String::from_utf8_lossy(name);
-                    if start {
-                        if separator.is_none() {
-                            paths = &session.revisions[i..];
-                            if marks.is_empty() && !rest.iter().any(|s| s.starts_with(b"--term-")) {
-                                session.write_terms = false;
-                            }
-                            break;
-                        }
-                        return Err(Error::invalid(format!("'{text}' does not appear to be a valid revision")));
-                    }
                     return option_error(Error::invalid(format!("Bad rev input: {text}")));
                 }
                 Err(err) => return Err(err),
@@ -404,16 +439,6 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         [first, tail @ ..] if first == b"--" => tail,
         all => all,
     };
-    if !saved.is_empty() && !ctx.repo.layout.prefix.is_empty() {
-        return Err(unsupported());
-    }
-    let mut path_args = vec![OsString::from("--")];
-    path_args.extend(saved.iter().map(|p| std::ffi::OsStr::from_bytes(p).to_owned()));
-    let mut listing = crate::rev_list::Listing::parse(ctx, &path_args)?;
-    listing.walk.first_parent = first_parent || session.first_parent;
-    if listing.has_paths() && listing.walk.paths.is_empty() {
-        return Err(unsupported());
-    }
     let expected = if restart { None } else { refs.resolve(RefName::new(b"BISECT_EXPECTED_REV")?)?.id };
     let mut unexpected = None;
     let mut changes = Vec::new();
@@ -474,7 +499,11 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
         // Only the predicted revision preserves Git's ancestry proof. A
         // manual mark off the chosen path invalidates it before selection.
         let checked = !start && unexpected.is_none() && ctx.repo.layout.git_dir.join("BISECT_ANCESTORS_OK").is_file();
-        match select(ctx, &store, id, &good, listing.walk, &skipped, checked)? {
+        let mut path_args = vec![OsString::from("--")];
+        path_args.extend(saved.iter().map(|p| std::ffi::OsStr::from_bytes(p).to_owned()));
+        let mut listing = crate::rev_list::Listing::parse_log(ctx, &path_args, true)?;
+        listing.walk.first_parent = first_parent || session.first_parent;
+        match select(ctx, &store, id, &good, listing, &skipped, checked)? {
             Choice::NoPaths => {
                 eprintln!("No testable commit found.\nMaybe you started with bad path arguments?");
                 result = ExitStatus::Code(4);

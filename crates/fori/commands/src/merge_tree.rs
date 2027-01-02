@@ -45,8 +45,26 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     let mut args = args.iter().map(|s| s.as_bytes());
     let mut base = None;
     let mut names = Vec::new();
+    const LONG: &[&[u8]] = &[
+        b"--write-tree",
+        b"--trivial-merge",
+        b"--messages",
+        b"--quiet",
+        b"--name-only",
+        b"--allow-unrelated-histories",
+        b"--stdin",
+        b"--merge-base",
+        b"--strategy-option",
+    ];
     while let Some(arg) = args.next() {
-        match arg {
+        let (word, value) = crate::options::long_spelling(arg, LONG)?;
+        if value.is_some() && !matches!(word, b"--merge-base" | b"--strategy-option") && LONG.contains(&word) {
+            return crate::options::no_value(word.strip_prefix(b"--").unwrap_or(word), true);
+        }
+        if value.is_some() && word == b"--no-merge-base" {
+            return crate::options::no_value(b"merge-base", false);
+        }
+        match word {
             b"--write-tree" => (),
             b"--stdin" => {
                 req.stdin = true;
@@ -56,16 +74,18 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             b"--messages" => req.messages = Some(true),
             b"--no-messages" => req.messages = Some(false),
             b"--name-only" => req.names_only = true,
-            b"--quiet" | b"--no-quiet" => req.quiet = arg == b"--quiet",
+            b"--quiet" => req.quiet = true,
             b"--allow-unrelated-histories" => req.unrelated = true,
-            b"--merge-base" => base = Some(args.next().ok_or_else(|| Error::invalid("missing merge base"))?),
-            b"--" => {
+            b"--merge-base" => {
+                base = Some(value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing merge base"))?)
+            }
+            b"--no-merge-base" => base = None,
+            b"--" | b"--end-of-options" => {
                 names.extend(args);
                 break;
             }
-            _ if arg.starts_with(b"--merge-base=") => base = arg.strip_prefix(b"--merge-base="),
-            _ if arg.starts_with(b"-X") => {
-                let value = arg.strip_prefix(b"-X").filter(|s| !s.is_empty()).or_else(|| args.next());
+            _ if word == b"--strategy-option" || arg.starts_with(b"-X") => {
+                let value = value.or_else(|| arg.strip_prefix(b"-X").filter(|s| !s.is_empty())).or_else(|| args.next());
                 match value {
                     Some(b"ours") => req.opts.favor = Favor::Ours,
                     Some(b"theirs") => req.opts.favor = Favor::Theirs,
@@ -82,8 +102,19 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                     _ => return Err(Error::unsupported("merge strategy option")),
                 }
             }
-            _ if arg.starts_with(b"-") => return Err(Error::unsupported("merge-tree option")),
-            _ => names.push(arg),
+            [b'-', b'-', option @ ..] => {
+                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(option));
+                return crate::help::usage_error(b"merge-tree");
+            }
+            [b'-', option, ..] => {
+                eprintln!("error: unknown switch `{}'", char::from(*option));
+                return crate::help::usage_error(b"merge-tree");
+            }
+            _ => {
+                names.push(arg);
+                names.extend(args);
+                break;
+            }
         }
     }
     if req.quiet {
@@ -104,7 +135,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     let objects = ctx.objects::<H>()?;
     if !req.stdin {
         let [left, right] = names.as_slice() else {
-            return Err(Error::unsupported("expected two merge-tree heads"));
+            return crate::help::usage_error(b"merge-tree");
         };
         return req.one(ctx, &objects, base, [left, right]);
     }
@@ -161,9 +192,17 @@ impl Request<'_> {
         } else {
             let mut tips = [Id::null(); 2];
             for (tip, name) in tips.iter_mut().zip(names) {
-                *tip = match ranges::commit(ctx, objects, name) {
+                *tip = match if name.is_empty() {
+                    Err(Error::invalid("Needed a single revision"))
+                } else {
+                    ranges::commit(ctx, objects, name)
+                } {
                     Ok(id) => id,
-                    Err(e) if !self.stdin && revision::is_missing(&e) => {
+                    Err(e)
+                        if !self.stdin
+                            && (revision::unresolved_operand(&e)
+                                || matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "expected commit")) =>
+                    {
                         eprintln!("merge-tree: {} - not something we can merge", String::from_utf8_lossy(name));
                         return Ok(ExitStatus::Failure);
                     }

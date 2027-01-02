@@ -19,7 +19,7 @@ fn graphical() -> bool {
 
 pub(super) fn show<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let raw = file(ctx, "BISECT_TERMS")?;
-    let terms = session::Session::parse(b"next", &[], &raw)?;
+    let terms = session::Session::parse(b"next", &[], &raw, |_| Ok(false))?;
     let refs = refs::store::<H>(ctx)?;
     let mut good = false;
     let prefix = format!("refs/bisect/{}-", terms.good);

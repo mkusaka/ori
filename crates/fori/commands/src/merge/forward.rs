@@ -195,7 +195,7 @@ fn source<H: HashKind>(
         revision::resolve_as::<H>(ctx, name, revision::ambiguity::Hint::Committish, false)
     };
     match resolved {
-        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") => (),
+        Err(e) if revision::unresolved_operand(&e) => (),
         result => return result.map(Some),
     }
 
@@ -429,7 +429,10 @@ fn execute<H: HashKind>(
     }
     let (next, kind) = fori_history::peel(&objects, source.id, fori_history::Peel::Tags, &mut Vec::new())?;
     if kind != fori_core::ObjectKind::Commit {
-        return Err(Error::invalid("expected commit"));
+        let name = String::from_utf8_lossy(name);
+        eprintln!("error: {name}: expected commit type, but the object dereferences to {} type", kind.name());
+        eprintln!("merge: {name} - not something we can merge");
+        return Ok(ExitStatus::Failure);
     }
     // Keep logical parent IDs, but check out the same commit bytes we authenticate.
     let replacements = if opts.verify_signatures { ranges::replacements(ctx)? } else { Default::default() };

@@ -11,6 +11,7 @@ python3 "$d/verify.py" --upstream "$g"
 python3 "$d/controls.py" --upstream "$g"
 python3 "$d/ignore_matrix.py" --upstream "$g" --fori "$FORI_BINARY"
 python3 "$d/operands.py" --upstream "$g/bin/git" --fori "$FORI_BINARY" --quick
+python3 "$d/option_matrix.py" --upstream "$g/bin/git" --fori "$FORI_BINARY" --quick
 python3 "$d/run.py" --upstream "$g" --fori "$FORI_BINARY" --jobs 2 --json results.json
 python3 "$d/together.py" --upstream "$g" --fori "$FORI_BINARY" --seed 41 --writers 2
 python3 "$d/faults.py" --upstream "$g" --fori "$FORI_BINARY" --command add --seed 42
@@ -30,7 +31,9 @@ Fixtures disable automatic maintenance (`maintenance.auto=false`, `gc.auto=0`). 
 
 `ignore_matrix.py` compares ignored and untracked status, check-ignore return codes and output for root and directory spellings, negations and tracked paths, newline and NUL input, and negative check-attr warnings. Supply `--kind` to run one format instead of all four.
 
-`operands.py` uses actual executable paths and case-sensitive Git configuration (`core.ignorecase=false`) on every fixture. The fixed-seed `--quick` panel fails on any difference and is capped at two minutes in Linux CI. Omit `--quick` for the discovery matrix and pass `--json differences.jsonl` to keep the mismatches. The comparison uses exit status, exact stdout, diagnostic classes and state (files, index rows, refs and metadata; not index stat refreshes or unreachable objects). Use `--command 'reflog show'` or `--site subdir` to rerun a subset, and `--self-check` to require equality in discovery mode too.
+`operands.py` uses actual executable paths and case-sensitive Git configuration (`core.ignorecase=false`) on every fixture. Omit `--quick` for the discovery matrix and pass `--json differences.jsonl` to keep the mismatches. The comparison uses exit status, exact stdout, diagnostic classes and state (files, index rows, refs and metadata; not index stat refreshes or unreachable objects). Use `--command 'reflog show'`, `--site subdir`, or `--recheck differences.jsonl` to rerun a subset. `--self-check` requires equality in discovery mode too.
+
+`option_matrix.py` uses the same comparison. Discovery requires `--docs /path/to/git/Documentation` from the reference version. It combines option definitions and `-h` output across 40 high-usage commands, tests values, repeats, negation, abbreviations and pairs in both orders, then fills a fixed-seed 20,500-case panel. `--inventory options.tsv` saves the discovered spellings. Both scripts accept `--baseline /path/to/old-fori --baseline-json before.jsonl` for a paired comparison. The two `--quick` panels require equality and share one two-minute Linux CI step; discovery is not a CI gate.
 
 `unverified-progress` is a refusal, never equality. Only `sequence.todo-lock` step 2 and `sequence.range-nil-reset` step 1 can report it. Git must continue to the expected tail and fori must refuse `cherry-pick --continue` with status 128, the exact diagnostic and unchanged raw state. Verify abort and skip independently on copies. Missing proof, changed files or mismatched strict fsck results remain failures. Git self-comparisons cannot use this class.
 

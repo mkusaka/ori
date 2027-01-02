@@ -883,7 +883,7 @@ pub(super) fn run_with_boundary(
                 b"--missing=print-info" => missing = objects::Missing::Info,
                 b"--no-filter" | b"--filter-print-omitted" => (),
                 arg if arg.starts_with(b"--filter=") => (),
-                b"--quiet" => quiet = true,
+                b"--quiet" | b"--no-quiet" => quiet = arg == "--quiet",
                 value if let Some(title) = value.strip_prefix(b"--progress=") => list.progress = Some(title),
                 b"--connectivity-check=full" | b"--connectivity-check=incremental" => (),
                 _ => expanded.push(arg.clone()),

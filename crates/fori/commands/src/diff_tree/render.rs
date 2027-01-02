@@ -118,7 +118,19 @@ impl<H: HashKind> File<'_, H> {
         }
         if opts.names == Names::Raw {
             write!(out, ":{:06o} {:06o} ", p.old.mode, p.new.mode).map_err(output_error)?;
-            for (id, width) in raw_ids(p, opts).into_iter().zip(self.widths) {
+            // Internal tool records need the actual child tip and dirtiness.
+            let ids = if opts.tool_raw && (p.old.mode == 0o160000 || p.new.mode == 0o160000) {
+                let mut ids = raw_ids(p, opts);
+                for (id, side) in ids.iter_mut().zip([p.old, p.new]) {
+                    if side.mode == 0o160000 {
+                        *id = side.id;
+                    }
+                }
+                ids
+            } else {
+                raw_ids(p, opts)
+            };
+            for (id, width) in ids.into_iter().zip(self.widths) {
                 let width = if opts.full_raw {
                     usize::MAX
                 } else if id.is_null() {
@@ -131,6 +143,9 @@ impl<H: HashKind> File<'_, H> {
                     out.extend_from_slice(b"...");
                 }
                 out.push(b' ');
+            }
+            if opts.tool_raw && p.dirty != *b".." {
+                out.extend_from_slice(if opts.reverse { b"dirty-left " } else { b"dirty-right " });
             }
         }
         let path = |out: &mut Vec<u8>, name: &[u8]| {

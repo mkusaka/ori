@@ -207,6 +207,7 @@ impl<'a> Selection<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    ctx.root()?;
     if let Some(end) = patch::requested(patch::Target::Restore, args) {
         return patch::run(ctx, patch::Target::Restore, args, end);
     }

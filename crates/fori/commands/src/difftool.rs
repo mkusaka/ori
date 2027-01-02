@@ -1,6 +1,6 @@
 //! Prepare the whole file list first: a later unsupported pair must never
 //! cause an earlier pair to be sent twice to a user's tool.
-use crate::{Context, ExitStatus, diff_tree, difftool_helper::Tool};
+use crate::{Context, ExitStatus, diff_tree, difftool_helper::Tool, output_error};
 use fori_core::{Error, FileMode, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256, TempFile};
 use fori_odb::ObjectStore;
 use std::{
@@ -79,6 +79,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if options.no_index {
         return crate::difftool_helper::repository_files(ctx, &options);
     }
+    ctx.root()?;
     let mut start = None;
     let mut diff = vec![
         OsString::from("--raw"),
@@ -89,7 +90,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut args = options.diff.iter().copied();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 diff.push(arg.to_owned());
                 diff.extend(args.map(OsStr::to_owned));
                 break;
@@ -112,7 +113,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     let mut raw = Vec::new();
-    let status = diff_tree::capture_diff(ctx, &diff, &mut raw)?;
+    let status = diff_tree::capture_tool_diff(ctx, &diff, &mut raw)?;
     if status != ExitStatus::Success || raw.is_empty() {
         return Ok(status);
     }
@@ -153,7 +154,7 @@ impl Drop for BlobDir {
 enum Side<'a, H: HashKind> {
     Missing,
     Work(&'a OsStr),
-    Blob(&'a OsStr, Id<H>),
+    Blob(&'a OsStr, Id<H>, Option<bool>),
 }
 
 impl<H: HashKind> Side<'_, H> {
@@ -166,8 +167,12 @@ impl<H: HashKind> Side<'_, H> {
         match self {
             Self::Missing => Ok(OsStr::new("/dev/null")),
             Self::Work(path) => Ok(path),
-            Self::Blob(base, id) => {
-                if objects.read(id, buf)? != ObjectKind::Blob {
+            Self::Blob(base, id, gitlink) => {
+                if let Some(dirty) = gitlink {
+                    buf.clear();
+                    writeln!(buf, "Subproject commit {id}{}", if *dirty { "-dirty" } else { "" })
+                        .map_err(output_error)?;
+                } else if objects.read(id, buf)? != ObjectKind::Blob {
                     return Err(Error::corrupt("difftool non-blob"));
                 }
                 let dir = BlobDir::create()?;
@@ -179,14 +184,14 @@ impl<H: HashKind> Side<'_, H> {
     }
 }
 
-fn side<'a, H: HashKind>(root: &Path, name: &'a [u8], mode: &[u8], id: Id<H>) -> Result<Side<'a, H>> {
+fn side<'a, H: HashKind>(root: &Path, name: &'a [u8], mode: &[u8], id: Id<H>, dirty: bool) -> Result<Side<'a, H>> {
     RepoPath::checked(name, true, true)?;
     match mode {
         b"000000" => return Ok(Side::Missing),
-        b"100644" | b"100755" => (),
+        b"100644" | b"100755" | b"160000" => (),
         _ => return Err(Error::refused("difftool: nonregular file")),
     }
-    if id == Id::null() {
+    if id == Id::null() && mode != b"160000" {
         let path = root.join(OsStr::from_bytes(name));
         for parent in path.ancestors().take_while(|p| *p != root) {
             let meta = fs::symlink_metadata(parent).map_err(|e| Error::io("stat", parent, e))?;
@@ -197,7 +202,7 @@ fn side<'a, H: HashKind>(root: &Path, name: &'a [u8], mode: &[u8], id: Id<H>) ->
         return Ok(Side::Work(OsStr::from_bytes(name)));
     }
     let base = Path::new(OsStr::from_bytes(name)).file_name().ok_or_else(|| Error::invalid("missing basename"))?;
-    Ok(Side::Blob(base, id))
+    Ok(Side::Blob(base, id, (mode == b"160000").then_some(dirty)))
 }
 
 fn launch<H: HashKind>(
@@ -222,7 +227,13 @@ fn launch<H: HashKind>(
         let new = f.next().ok_or_else(invalid)?;
         let a = Id::<H>::parse(f.next().ok_or_else(invalid)?)?;
         let b = Id::<H>::parse(f.next().ok_or_else(invalid)?)?;
-        let &status = f.next().and_then(|v| v.first()).ok_or_else(invalid)?;
+        let flag = f.next().ok_or_else(invalid)?;
+        let (dirty_left, dirty_right, flag) = match flag {
+            b"dirty-left" => (true, false, f.next().ok_or_else(invalid)?),
+            b"dirty-right" => (false, true, f.next().ok_or_else(invalid)?),
+            _ => (false, false, flag),
+        };
+        let &status = flag.first().ok_or_else(invalid)?;
         let first = fields.next().ok_or_else(invalid)?;
         let second = match status {
             b'T' if directory.is_some() => first,
@@ -230,7 +241,7 @@ fn launch<H: HashKind>(
             b'R' | b'C' => fields.next().ok_or_else(invalid)?,
             _ => return Err(Error::refused("difftool: file type change")),
         };
-        pairs.push((OsStr::from_bytes(first), (old, a, status), (second, new, b)));
+        pairs.push((OsStr::from_bytes(first), (old, a, status), (second, new, b), (dirty_left, dirty_right)));
     }
     if let Some(start) = start {
         let value = match start {
@@ -239,7 +250,7 @@ fn launch<H: HashKind>(
         let name = crate::add::normalize(&ctx.repo.layout.prefix, value)?;
         let at = pairs
             .iter()
-            .position(|(p, _, _)| p.as_bytes() == name)
+            .position(|(p, ..)| p.as_bytes() == name)
             .ok_or_else(|| Error::invalid(format!("No such path '{}', in the diff", String::from_utf8_lossy(value))))?;
         match start {
             Start::Rotate(_) => pairs.rotate_left(at),
@@ -249,7 +260,7 @@ fn launch<H: HashKind>(
         }
     }
     // A one-path unmerged record never invokes the external diff helper.
-    pairs.retain(|(_, (_, _, status), _)| *status != b'U');
+    pairs.retain(|(_, (_, _, status), ..)| *status != b'U');
     if pairs.is_empty() && directory.is_none() {
         if matches!(tool, Ok(None)) {
             eprintln!(
@@ -261,19 +272,19 @@ fn launch<H: HashKind>(
     let tool = tool?.ok_or_else(Tool::unconfigured)?;
     if let Some(links) = directory {
         let mut image = directory::Images::new()?;
-        for (first, (old, a, status), (second, new, b)) in pairs {
+        for (first, (old, a, status), (second, new, b), (left_dirty, right_dirty)) in pairs {
             let gitlink = old == b"160000" || new == b"160000";
             if status != b'C' {
-                image.add(&objects, root, first.as_bytes(), (old, a), None, gitlink.then_some(false))?;
+                image.add(&objects, root, first.as_bytes(), (old, a), None, gitlink.then_some(left_dirty))?;
             }
-            image.add(&objects, root, second, (new, b), Some(links), gitlink.then_some(a == b))?;
+            image.add(&objects, root, second, (new, b), Some(links), gitlink.then_some(right_dirty))?;
         }
         return image.run(ctx, &tool);
     }
     let pairs = pairs
         .into_iter()
-        .map(|(first, (old, a, _), (second, new, b))| {
-            Ok((first, side(root, first.as_bytes(), old, a)?, side(root, second, new, b)?))
+        .map(|(first, (old, a, _), (second, new, b), (left_dirty, right_dirty))| {
+            Ok((first, side(root, first.as_bytes(), old, a, left_dirty)?, side(root, second, new, b, right_dirty)?))
         })
         .collect::<Result<Vec<_>>>()?;
     let count = OsString::from(pairs.len().to_string());

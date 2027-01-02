@@ -132,9 +132,31 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut fmt = None;
     let mut tree = None;
     let mut time = None;
+    const LONG: &[&[u8]] = &[
+        b"--format",
+        b"--prefix",
+        b"--add-file",
+        b"--add-virtual-file",
+        b"--output",
+        b"--worktree-attributes",
+        b"--verbose",
+        b"--list",
+        b"--mtime",
+        b"--remote",
+        b"--exec",
+    ];
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        match arg.as_bytes() {
+        let (word, value) = crate::options::long_spelling(arg.as_bytes(), LONG)?;
+        if value.is_some()
+            && (matches!(word, b"--list" | b"--verbose" | b"--worktree-attributes") || word.starts_with(b"--no-"))
+        {
+            let name = word.strip_prefix(b"--").unwrap_or(word);
+            return name
+                .strip_prefix(b"no-")
+                .map_or_else(|| crate::options::no_value(name, true), |name| crate::options::no_value(name, false));
+        }
+        match word {
             b"--list" | b"-l" => listing = true,
             b"--no-list" => listing = false,
             b"-v" | b"--verbose" => opts.verbose = true,
@@ -149,33 +171,51 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 break;
             }
             b"-o" | b"--output" => {
-                opts.output = Some(args.next().ok_or_else(|| Error::invalid("missing archive path"))?.as_os_str())
+                opts.output = Some(OsStr::from_bytes(
+                    value
+                        .or_else(|| args.next().map(|arg| arg.as_bytes()))
+                        .ok_or_else(|| Error::invalid("missing archive path"))?,
+                ))
             }
             b"--worktree-attributes" => opts.worktree = true,
             b"--no-worktree-attributes" => opts.worktree = false,
             b"--no-add-file" | b"--no-add-virtual-file" => opts.extra.clear(),
             b"--add-file" | b"--add-virtual-file" => {
-                let value = args.next().ok_or_else(|| Error::invalid("missing archive file"))?.as_bytes();
-                opts.extra.push(if arg == "--add-file" {
+                let value = value
+                    .or_else(|| args.next().map(|arg| arg.as_bytes()))
+                    .ok_or_else(|| Error::invalid("missing archive file"))?;
+                opts.extra.push(if word == b"--add-file" {
                     Extra::File(opts.prefix, value)
                 } else {
                     virtual_file(&ctx.repo.layout.prefix, value)?
                 });
             }
-            s if let Some(value) = s.strip_prefix(b"--add-file=") => opts.extra.push(Extra::File(opts.prefix, value)),
-            s if let Some(value) = s.strip_prefix(b"--add-virtual-file=") => {
-                opts.extra.push(virtual_file(&ctx.repo.layout.prefix, value)?)
+            b"--prefix" => {
+                opts.prefix = value
+                    .or_else(|| args.next().map(|arg| arg.as_bytes()))
+                    .ok_or_else(|| Error::invalid("missing prefix"))?
             }
-            b"--prefix" => opts.prefix = args.next().ok_or_else(|| Error::invalid("missing prefix"))?.as_bytes(),
-            b"--format" => fmt = Some(args.next().ok_or_else(|| Error::invalid("missing archive format"))?.as_bytes()),
+            b"--format" => {
+                fmt = Some(
+                    value
+                        .or_else(|| args.next().map(|arg| arg.as_bytes()))
+                        .ok_or_else(|| Error::invalid("missing archive format"))?,
+                )
+            }
             [b'-', n @ b'0'..=b'9'] => opts.level = i32::from(*n - b'0'),
-            s if let Some(f) = s.strip_prefix(b"--format=") => fmt = Some(f),
-            s if let Some(p) = s.strip_prefix(b"--prefix=") => opts.prefix = p,
-            s if let Some(p) = s.strip_prefix(b"--output=") => opts.output = Some(OsStr::from_bytes(p)),
             b"--mtime" => {
-                time = Some(mtime(args.next().ok_or_else(|| Error::invalid("missing archive time"))?.as_bytes())?);
+                time = Some(mtime(
+                    value
+                        .or_else(|| args.next().map(|arg| arg.as_bytes()))
+                        .ok_or_else(|| Error::invalid("missing archive time"))?,
+                )?);
             }
-            s if let Some(t) = s.strip_prefix(b"--mtime=") => time = Some(mtime(t)?),
+            b"--exec" => {
+                // Only remote archive launches a service; this local flag is inert.
+                value
+                    .or_else(|| args.next().map(|arg| arg.as_bytes()))
+                    .ok_or_else(|| Error::invalid("missing archive executable"))?;
+            }
             [b'-', ..] => return Err(Error::unsupported("archive option")),
             name if tree.is_none() => tree = Some(name),
             _ => opts.paths.push(arg.clone()),

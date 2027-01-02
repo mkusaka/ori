@@ -278,6 +278,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
                 continue;
             }
             let path = crate::revision::prefix_path(&ctx.repo.layout.prefix, &decoded)?;
+            if path.is_empty() || fori_repo::directory_operand(&decoded) {
+                let suffix = if path.is_empty() { "" } else { "/" };
+                eprintln!("Ignoring path {}{suffix}", String::from_utf8_lossy(&path));
+                continue;
+            }
             RepoPath::new(&path)?;
             paths.push(path);
         }

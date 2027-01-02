@@ -114,10 +114,11 @@ pub(super) fn apply<H: HashKind>(
             }
         } else if let Some(actual) = &disk {
             if !include {
-                // A populated skip-worktree path is local work until proved otherwise.
-                // A stale or cleared stat cache is not proof of a local edit.
+                // Git leaves stat-dirty paths visible. Still prove the contents
+                // before removing a stat-clean path, including racy entries.
                 if !entry.flags.skip_worktree
                     && !entry.flags.intent_to_add
+                    && entry.stat.matches(&actual.stat, policy)
                     && actual.mode & 0o170000 == 0o100000
                     && entry.mode & 0o170000 == 0o100000
                     && index::mode(actual, Some(entry.mode), policy)? == entry.mode

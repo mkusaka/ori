@@ -45,7 +45,7 @@ pub(super) struct Preflight<'a> {
 }
 
 pub(super) fn detached(arg: &[u8]) -> bool {
-    matches!(arg, b"--glob" | b"--grep" | b"--author" | b"--committer" | b"--filter")
+    matches!(arg, b"--glob" | b"--grep" | b"--author" | b"--committer" | b"--filter" | b"--exclude-hidden" | b"--date")
 }
 
 fn bad_number(arg: &[u8]) -> bool {
@@ -118,7 +118,7 @@ impl<'a> Preflight<'a> {
     fn expansion(&mut self, arg: &'a [u8]) {
         match arg {
             b"--oneline" => self.oneline = true,
-            b"--quiet" => self.quiet = true,
+            b"--quiet" | b"--no-quiet" => self.quiet = arg == b"--quiet",
             b"--stdin" => self.stdin = true,
             b"--exclude-promisor-objects" => self.exclude_promisor = true,
             b"--use-bitmap-index" => self.bitmap = true,

@@ -247,6 +247,7 @@ pub(super) struct Options {
     pub submodule_prefix: Vec<u8>,
     pub refresh_children: bool,
     pub verify_worktree: bool,
+    pub tool_raw: bool,
     pub reverse: bool,
     pub abbrev: Option<usize>,
     pub full_raw: bool,
@@ -938,12 +939,8 @@ impl Options {
                     options.patch = true;
                     options.names = Names::Raw;
                 }
-                b"--quiet" => {
-                    options.quick = true;
-                    options.quiet = true;
-                    options.exit = true;
-                }
-                b"--exit-code" => options.exit = true,
+                b"--quiet" | b"--no-quiet" => options.quick = arg == b"--quiet",
+                b"--exit-code" | b"--no-exit-code" => options.exit = arg == b"--exit-code",
                 b"-z" => options.z = true,
                 b"-r" if command != Command::Pairs => options.recursive = true,
                 _ if arg == b"--max-depth" || arg.starts_with(b"--max-depth=") => {
@@ -1191,6 +1188,8 @@ impl Options {
         options.pickaxe = search.compile(!options.find_objects.is_empty(), options.pickaxe_all)?;
         options.pickaxe_all &= options.pickaxe.is_some();
         options.recursive |= options.pickaxe.is_some();
+        options.quiet |= options.quick;
+        options.exit |= options.quick;
         options.content_exit = external && options.exit;
         let no_output = suppressed
             && !options.patch

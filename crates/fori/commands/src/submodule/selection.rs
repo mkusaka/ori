@@ -3,10 +3,7 @@
 use crate::Context;
 use fori_core::{Error, Result};
 use fori_repo::Pathspec;
-use std::{
-    ffi::OsString,
-    os::unix::ffi::{OsStrExt, OsStringExt},
-};
+use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
 pub(crate) struct Selection {
     requested: Pathspec,
@@ -15,15 +12,7 @@ pub(crate) struct Selection {
 }
 impl Selection {
     pub(crate) fn new(ctx: &Context<'_>, paths: &[OsString]) -> Result<Self> {
-        let mut requested = Vec::new();
-        for arg in paths {
-            // A gitlink accepts a trailing slash even though the index
-            // records it as a single leaf, not a tree of files.
-            let raw = arg.as_bytes();
-            let trimmed = raw.strip_suffix(b"/").unwrap_or(raw);
-            requested.push(OsString::from_vec(trimmed.to_vec()));
-        }
-        let requested = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, &requested)?;
+        let requested = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, paths)?;
         if requested.needs_attributes() {
             return Err(Error::unsupported("attribute submodule pathspec"));
         }
@@ -46,9 +35,9 @@ impl Selection {
         };
         Ok(Self { requested, hits, active_paths })
     }
-    pub(super) fn selected(&mut self, path: &[u8]) -> Result<bool> {
-        self.requested.mark_matches(path, None, &mut self.hits)?;
-        self.requested.matches(path, None)
+    pub(super) fn selected(&mut self, path: &[u8], gitlink: bool) -> Result<bool> {
+        self.requested.mark_matches_entry(path, gitlink, None, &mut self.hits)?;
+        self.requested.matches_entry(path, gitlink, None)
     }
     pub(super) fn active(&self, ctx: &Context<'_>, name: &[u8], path: &[u8]) -> Result<bool> {
         let name = std::str::from_utf8(name).map_err(|_| Error::unsupported("non-UTF-8 module name"))?;
@@ -74,7 +63,8 @@ impl Selection {
             if entry.mode == 0o040000 {
                 return Err(Error::unsupported("sparse submodule index"));
             }
-            if self.selected(entry.path)? && entry.mode == 0o160000 {
+            let gitlink = entry.mode == 0o160000;
+            if self.selected(entry.path, gitlink)? && gitlink {
                 links.push(slot);
             }
         }

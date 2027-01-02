@@ -165,19 +165,38 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
     let mut quiet = false;
     let mut refresh = true;
     let mut recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
+    const LONG: &[&[u8]] = &[
+        b"--soft",
+        b"--mixed",
+        b"--hard",
+        b"--keep",
+        b"--merge",
+        b"--quiet",
+        b"--refresh",
+        b"--recurse-submodules",
+        b"--patch",
+        b"--intent-to-add",
+        b"--auto-advance",
+        b"--pathspec-from-file",
+        b"--pathspec-file-nul",
+    ];
     while let Some((arg, rest)) = args.split_first() {
-        let choice = match arg.as_bytes() {
+        let (word, value) = crate::options::long_spelling(arg.as_bytes(), LONG)?;
+        if value.is_some() {
+            return Err(Error::refused_option("reset", arg.as_bytes()));
+        }
+        let choice = match word {
             b"--soft" => Some(Kind::Soft),
             b"--mixed" => Some(Kind::Mixed),
             b"--hard" => Some(Kind::Hard),
             b"--keep" => Some(Kind::Keep),
             b"--merge" => Some(Kind::Merge),
-            b"-q" | b"--quiet" => {
-                quiet = true;
+            b"-q" | b"--quiet" | b"--no-quiet" => {
+                quiet = word != b"--no-quiet";
                 None
             }
             b"--recurse-submodules" | b"--no-recurse-submodules" => {
-                recurse = arg == "--recurse-submodules";
+                recurse = word == b"--recurse-submodules";
                 None
             }
             b"--no-refresh" => {
@@ -189,14 +208,14 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
                 None
             }
             b"--" => break,
-            s if s.starts_with(b"-") => return Err(Error::refused_option("reset", s)),
+            b"--end-of-options" => {
+                args = rest;
+                break;
+            }
+            s if s.starts_with(b"-") => return Err(Error::refused_option("reset", arg.as_bytes())),
             _ => break,
         };
-        if let Some(choice) = choice
-            && kind.replace(choice).is_some()
-        {
-            return Err(Error::invalid("multiple reset modes"));
-        }
+        kind = choice.or(kind);
         args = rest;
     }
     let (rev, paths) = operands::<H>(ctx, args)?;

@@ -192,11 +192,13 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
     }
     let mut files = Vec::new();
     let mut unsafe_paths = false;
+    let (mut index, mut cached) = (false, false);
+    let mut filter_additions = false;
     let explicit_space = args.iter().any(|arg| arg.as_bytes().starts_with(b"--whitespace="));
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--" => {
+            b"--" | b"--end-of-options" => {
                 files.extend(args);
                 break;
             }
@@ -206,13 +208,10 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
             s if let Some(path) = s.strip_prefix(b"--build-fake-ancestor=") => {
                 opts.ancestor = Some(std::ffi::OsStr::from_bytes(path).to_owned());
             }
-            b"--check" => opts.check = true,
-            b"--index" => {
-                if opts.target != Target::Cached {
-                    opts.target = Target::Both
-                }
-            }
-            b"--cached" => opts.target = Target::Cached,
+            b"--check" | b"--no-check" => opts.check = arg == "--check",
+            b"--index" | b"--no-index" => index = arg == "--index",
+            b"--cached" | b"--no-cached" => cached = arg == "--cached",
+            b"--no-add" | b"--add" => filter_additions = arg == "--no-add",
             b"-N" | b"--intent-to-add" => opts.intent = true,
             b"-3" | b"--3way" => opts.three = true,
             b"--unsafe-paths" | b"--no-unsafe-paths" => unsafe_paths = arg == "--unsafe-paths",
@@ -224,7 +223,7 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
             b"--summary" => opts.stats.summary = true,
             b"-z" => opts.stats.zero = true,
             b"--apply" => opts.apply = true,
-            b"-R" | b"--reverse" => opts.reverse = true,
+            b"-R" | b"--reverse" | b"--no-reverse" => opts.reverse = arg != "--no-reverse",
             b"--recount" => opts.recount = true,
             b"--allow-empty" => opts.allow_empty = true,
             b"--reject" | b"--no-reject" => opts.reject = arg == "--reject",
@@ -279,6 +278,16 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
             _ => files.push(arg),
         }
     }
+    if filter_additions {
+        return Err(Error::unsupported("apply --no-add"));
+    }
+    opts.target = if cached {
+        Target::Cached
+    } else if index {
+        Target::Both
+    } else {
+        Target::Worktree
+    };
     if opts.reject && opts.three {
         return Err(Error::invalid(REJECT_THREE));
     }

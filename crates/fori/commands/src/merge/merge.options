@@ -3,7 +3,7 @@
 --commit --no-commit|commit a clean merge automatically
 --squash --no-squash|combine changes without a merge commit
 --autostash --no-autostash|save and reapply local changes
---allow-unrelated-histories|allow histories without a common base
+--allow-unrelated-histories --no-allow-unrelated-histories|allow histories without a common base
 -s --strategy <name>|select a merge strategy
 -X --strategy-option <value>|configure the strategy
 --rerere-autoupdate --no-rerere-autoupdate|stage reused conflict resolutions
@@ -19,4 +19,4 @@
 --verify-signatures --no-verify-signatures|control tip signature checks
 -n --stat --no-stat --summary --no-summary|control the change summary
 --compact-summary --no-compact-summary|show mode changes in the summary
--q --quiet -v --verbose|adjust reporting detail
+-q --quiet --no-quiet -v --verbose|adjust reporting detail

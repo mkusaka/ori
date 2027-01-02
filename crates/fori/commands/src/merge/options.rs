@@ -189,11 +189,12 @@ pub(super) fn parse<'a>(
         }
         let mut next = || args.next().ok_or_else(|| Error::invalid("missing option value"));
         match arg {
-            b"--" => options = false,
+            b"--" | b"--end-of-options" => options = false,
             b"--ff-only" => ff = FastForward::Only,
             b"--ff" => ff = FastForward::Allow,
             b"--no-ff" => ff = FastForward::Never,
             b"-q" | b"--quiet" => quiet = true,
+            b"--no-quiet" => quiet = false,
             b"-n" | b"--no-stat" | b"--no-summary" | b"--no-compact-summary" => stat = false,
             b"--stat" | b"--summary" | b"--compact-summary" => {
                 stat = true;
@@ -204,7 +205,9 @@ pub(super) fn parse<'a>(
             _ if arg.starts_with(b"--log=") => {
                 log = crate::revision::number(arg.strip_prefix(b"--log=").unwrap_or_default())?
             }
-            b"--allow-unrelated-histories" => unrelated = true,
+            b"--allow-unrelated-histories" | b"--no-allow-unrelated-histories" => {
+                unrelated = arg == b"--allow-unrelated-histories";
+            }
             b"--no-commit" => commit = Some(false),
             b"--commit" => commit = Some(true),
             b"--squash" => squash = true,
@@ -227,18 +230,26 @@ pub(super) fn parse<'a>(
             b"--no-verify-signatures" => verify_signatures = false,
             b"-v" | b"--verbose" => quiet = false,
             b"--into-name" => into = Some(next()?),
-            b"-m" | b"--message" => {
+            _ if matches!(arg, b"-m" | b"--message") || arg.starts_with(b"--message=") => {
+                let value = match arg.strip_prefix(b"--message=") {
+                    Some(value) => value,
+                    None => next()?,
+                };
                 let text = message.get_or_insert_with(Vec::new);
                 if !text.is_empty() {
                     text.extend_from_slice(b"\n\n");
                 }
-                text.extend_from_slice(next()?);
+                text.extend_from_slice(value);
             }
-            b"-F" | b"--file" => {
+            _ if matches!(arg, b"-F" | b"--file") || arg.starts_with(b"--file=") => {
                 if message.is_some() {
                     return Err(Error::unsupported("combined merge message sources"));
                 }
-                let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(next()?));
+                let value = match arg.strip_prefix(b"--file=") {
+                    Some(value) => value,
+                    None => next()?,
+                };
+                let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(value));
                 message = Some(std::fs::read(&path).map_err(|e| Error::io("read", path, e))?);
             }
             b"--strategy" | b"-s" => methods.push(next()?),
@@ -246,7 +257,7 @@ pub(super) fn parse<'a>(
                 methods.push(arg.strip_prefix(b"--strategy=").or_else(|| arg.strip_prefix(b"-s")).unwrap_or_default());
             }
             _ if arg.starts_with(b"--into-name=") => into = arg.strip_prefix(b"--into-name="),
-            _ if arg.starts_with(b"-X") || arg.starts_with(b"--strategy-option=") => {
+            _ if arg.starts_with(b"-X") || arg == b"--strategy-option" || arg.starts_with(b"--strategy-option=") => {
                 let value = match arg.strip_prefix(b"-X").or_else(|| arg.strip_prefix(b"--strategy-option=")) {
                     Some(b"") | None => next()?,
                     Some(v) => v,

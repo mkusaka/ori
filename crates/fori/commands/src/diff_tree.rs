@@ -389,16 +389,44 @@ fn diff_inner(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
 }
 
 pub(crate) fn capture_diff(ctx: &mut Context<'_>, args: &[OsString], dest: &mut Vec<u8>) -> Result<ExitStatus> {
-    capture(ctx, args, dest, false)
+    capture(ctx, args, dest, false, false)
+}
+
+pub(crate) fn capture_tool_diff(ctx: &mut Context<'_>, args: &[OsString], dest: &mut Vec<u8>) -> Result<ExitStatus> {
+    capture(ctx, args, dest, false, true)
 }
 
 pub(crate) fn verify_diff(ctx: &mut Context<'_>, args: &[OsString], dest: &mut Vec<u8>) -> Result<ExitStatus> {
-    capture(ctx, args, dest, true)
+    capture(ctx, args, dest, true, false)
 }
 
-fn capture(ctx: &mut Context<'_>, args: &[OsString], dest: &mut Vec<u8>, verify_worktree: bool) -> Result<ExitStatus> {
-    let (mut opts, revs, paths) = Options::parse(ctx, args, Command::Diff)?;
+fn capture(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    dest: &mut Vec<u8>,
+    verify_worktree: bool,
+    tool_raw: bool,
+) -> Result<ExitStatus> {
+    let (mut opts, mut revs, paths) = Options::parse(ctx, args, Command::Diff)?;
     opts.verify_worktree = verify_worktree;
+    opts.tool_raw = tool_raw;
+    let expanded;
+    if tool_raw
+        && let [arg] = revs.as_slice()
+        && !arg.contains(&b':')
+    {
+        if arg.ends_with(b"^!") || arg.ends_with(b"^@") || crate::ranges::parent_range(arg)?.is_some() {
+            expanded = match ctx.repo.layout.format {
+                Format::Sha1 => parent_revisions::<Sha1>(ctx, Command::Diff, arg)?,
+                Format::Sha256 => parent_revisions::<Sha256>(ctx, Command::Diff, arg)?,
+            };
+            revs = expanded.iter().map(String::as_bytes).collect();
+        } else if let Some(name) = arg.strip_prefix(b"^")
+            && !name.is_empty()
+        {
+            revs[0] = name;
+        }
+    }
     match ctx.repo.layout.format {
         Format::Sha1 => compare::<Sha1>(ctx, Command::Diff, &opts, &revs, &paths, Some(dest)),
         Format::Sha256 => compare::<Sha256>(ctx, Command::Diff, &opts, &revs, &paths, Some(dest)),
