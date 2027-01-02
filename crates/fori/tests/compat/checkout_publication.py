@@ -5469,6 +5469,103 @@ def exercise(base, trace, table):
         r.git('fsck --strict')
 
 
+def octopus_obstructions(base, trace):
+    for tracked in (False, True):
+        r = Repo(base/str(tracked), FORI, trace, False)
+        shared = r.root/'kept/leaf'
+        shared.parent.mkdir()
+        shared.write_bytes(b'shared\n')
+        blocked = r.root/'blocked'
+        if tracked:
+            blocked.write_bytes(b'base\n')
+        r.git('add .')
+        r.git('commit -qm base')
+        r.git('branch base')
+        for branch, path in [('topic', 'topic'), ('other', 'blocked')]:
+            r.git(f'switch -qc {branch} base')
+            (r.root/path).write_bytes(b'incoming\n')
+            r.git(f'add {path}')
+            r.git(f'commit -qm {branch}')
+        r.git('switch -q main')
+        tip = r.commit('ours')
+        index = r.git('ls-files --stage')
+        blocked.write_bytes(b'private edit\n')
+        p = r.run('merge --no-edit topic other', exe=FORI)
+        check(p.returncode != 0 and r.oid() == tip and r.git('ls-files --stage') == index, p)
+        check((b'not uptodate' if tracked else b'untracked') in p.stderr and b'blocked' in p.stderr, p)
+        check(blocked.read_bytes() == b'private edit\n' and not (r.root/'topic').exists(), p)
+    print('Octopus refused edited and untracked obstructions')
+
+
+def read_tree_reset_obstructions(base, trace):
+    r = Repo(base, FORI, trace, False)
+    r.git('switch -qc target')
+    one, two = r.root/'one', r.root/'two'
+    one.write_bytes(b'incoming one\n')
+    two.write_bytes(b'incoming two\n')
+    r.git('commit -qam target')
+    r.git('switch -q main')
+    r.git('rm --cached two')
+    one.write_bytes(b'edited tracked file\n')
+    two.write_bytes(b'private untracked file\n')
+    command = 'read-tree --reset -u target'
+    if FORI != GIT:
+        index = (r.dot/'index').read_bytes()
+        with two.open('r+b', buffering=0) as editor:
+            original = os.fstat(editor.fileno())
+
+            def edit():
+                check(not two.exists(), 'untracked input was not saved')
+                editor.seek(0, os.SEEK_END)
+                editor.write(b'late edit\n')
+
+            status = r.overlap(command, 'create two', 'rev-parse HEAD', pause_candidate=True,
+                               held=['index.lock'], receipt=edit, success=(False, True))
+        check(status == (128, 0) and not r.errors and (r.dot/'index').read_bytes() == index,
+              (status, r.errors, r.gated_stderr))
+        check(one.read_bytes() == b'edited tracked file\n', 'lost tracked edit')
+        saved, = r.dot.glob('.fori-stage-*/*')
+        check(os.path.samestat(original, saved.stat()) and os.fsencode(saved) in r.gated_stderr,
+              'lost or unreported recovery file')
+        check(saved.read_bytes() == b'private untracked file\nlate edit\n', 'lost untracked edit')
+        saved.replace(two)
+    r.run(command, exe=FORI).check_returncode()
+    check(one.read_bytes() == b'incoming one\n' and two.read_bytes() == b'incoming two\n', command)
+    print('Read-tree reset kept disputed inputs and replaced them on retry')
+
+
+def temporary_output_peers(base, trace):
+    for option in ('--temp', '--stage=all'):
+        r = Repo(base/option[2:], FORI, trace, False)
+        if option == '--stage=all':
+            oid = r.git('rev-parse :one')
+            r.git('update-index --force-remove one')
+            rows = b''.join(b'100644 ' + oid + b' ' + bytes([n]) + b'\tone\n' for n in b'123')
+            r.git('update-index --index-info', rows)
+        before = (r.dot/'index').read_bytes()
+        pattern = 'merge_file_*' if FORI == GIT else '.merge_file_*'
+        receipt = []
+
+        def edit():
+            draft, = r.root.glob(pattern)
+            draft.write_bytes(b'peer edit\n')
+            receipt.append((draft, draft.stat()))
+
+        # The exclusive temporary name is not a lease on its contents.
+        if FORI == GIT:
+            r.run(f'checkout-index {option} one', exe=GIT).check_returncode()
+            continue
+        status = r.overlap(f'checkout-index {option} one', 'after-create ' + pattern,
+                           'rev-parse HEAD', pause_candidate=True, receipt=edit,
+                           success=(False, True), expected_stdout=b'')
+        check(status == (128, 0) and not r.errors and b'new draft changed' in r.gated_stderr,
+              (option, status, r.errors, r.gated_stderr))
+        draft, original = receipt[0]
+        check(os.path.samestat(original, draft.stat()) and draft.read_bytes() == b'peer edit\n', option)
+        check((r.dot/'index').read_bytes() == before and (r.root/'one').read_bytes() == b'one\n', option)
+        print('Checkout-index temporary output kept peer edit', option, 'PASS')
+
+
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -5572,6 +5669,9 @@ if __name__ == '__main__':
             read_tree_inputs(root/f'unpack-{kind}', trace, kind)
         print('Read-tree recovered clean worktree inputs through failed index publication')
         index_output_preflight(root/'output-preflight', trace)
+        temporary_output_peers(root/'temp-output-peers', trace)
+        read_tree_reset_obstructions(root/'read-reset-obstructions', trace)
+        octopus_obstructions(root/'octopus-obstructions', trace)
         index_stdin_preflight(root/'stdin-preflight', trace)
         index_expansion_receipts(root/'index-expansion', trace)
         print('Unmerged sparse expansion kept conflict rows, resolve-undo and bounded raw diagnostics')

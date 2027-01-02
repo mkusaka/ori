@@ -597,8 +597,7 @@ fn execute<H: HashKind>(
         }
         let mut automatic = octopus::Automatic::default();
         let (mut merged, label) = if octopus && !opts.ours && staged.is_empty() {
-            let (merged, legs) =
-                octopus::fold(ctx, &objects, &snapshot.index, (before, old), &source.parents, &mut output)?;
+            let (merged, legs) = octopus::fold(ctx, &objects, &snapshot, (before, old), &source.parents, &mut output)?;
             automatic = legs;
             if fallback {
                 if !merged.plan.clean() || !automatic.failed.is_empty() {

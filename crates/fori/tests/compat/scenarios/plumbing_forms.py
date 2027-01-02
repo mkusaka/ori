@@ -5,7 +5,8 @@ from . import seed, step
 def read_tree(r):
     seed(r)
     r.write('next', b'new tree\n')
-    r.setup('add', 'next')
+    r.write('a', b'updated\n')
+    r.setup('add', 'next', 'a')
     r.setup('commit', '-qm', 'next')
     r.setup('reset', '-q', '--hard', 'HEAD^')
     tree = r.setup('rev-parse', 'HEAD@{1}').strip().decode()
@@ -17,8 +18,10 @@ def read_tree(r):
     r.write('next', b'untracked\n')
     yield step('read-tree', '-m', '-u', 'HEAD', tree)
     assert (r.root/'next').read_bytes() == b'untracked\n'
+    r.write('a', b'edited\n')
     yield step('read-tree', '--reset', '-u', 'HEAD', tree)
     assert (r.root/'next').read_bytes() == b'new tree\n'
+    assert (r.root/'a').read_bytes() == b'updated\n'
 
 
 def checkout_index(r):

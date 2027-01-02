@@ -4,10 +4,13 @@ use super::Options;
 use crate::{Context, merge, ranges, stage};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::{
-    Item,
+    DIRECTORY, Item,
     merge::{Merged, Stages},
 };
 use fori_odb::ObjectStore;
+use std::collections::{BTreeMap, BTreeSet};
+
+mod walk;
 
 pub(super) struct Group<'a, H: HashKind> {
     pub heads: Vec<Id<H>>,
@@ -323,19 +326,24 @@ pub(super) struct Automatic<H: HashKind> {
 pub(super) fn fold<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
-    index: &fori_index::Image<H>,
+    snapshot: &stage::Snapshot<H>,
     (before, old): (Id<H>, Id<H>),
     heads: &[Id<H>],
     progress: &mut Vec<u8>,
 ) -> Result<(Merged<H>, Automatic<H>)> {
-    use fori_index::{Edit, Entry, Index};
-    use std::collections::BTreeMap;
     let mut automatic = Automatic::default();
     let lines = std::mem::take(progress);
     let mut history = ranges::history(ctx, objects)?;
     let mut parents = vec![before];
     let mut result = Merged { root: old, plan: fori_diff::merge::Plan::default() };
     let mut scratch = Vec::new();
+    let index = &snapshot.index;
+    let timestamp = snapshot.timestamp();
+    let mut cursor = index.cursor();
+    let mut reusable = BTreeSet::new();
+    if let Some(cache) = index.cache_tree()? {
+        walk::reusable(&cache, &mut reusable);
+    }
     let mut cleaner = fori_work::Cleaner::with_blobs(&ctx.repo, index, |id, buf| objects.read(id, buf).map(|_| ()))?;
     let mut lines = lines.split_inclusive(|b| *b == b'\n');
     let mut non_ff = false;
@@ -345,13 +353,19 @@ pub(super) fn fold<H: HashKind>(
     // later head moves it back. A missing file may be replaced.
     let mut edited =
         |path: &[u8], current: Option<Item<H>>, cleaner: &mut fori_work::Cleaner<'_, H, _>| -> Result<bool> {
-            let Some(entry) = index.cursor().get(path, 0)? else { return Ok(false) };
+            let Some(entry) = cursor.get(path, 0)? else { return Ok(false) };
             if current != Some(Item { id: entry.id, mode: entry.mode }) || entry.mode == 0o160000 {
                 return Ok(false);
             }
             let Some(stat) = cleaner.stat(path)? else { return Ok(false) };
             if crate::effects::index::mode(&stat, Some(entry.mode), policy).ok() != Some(entry.mode) {
                 return Ok(true);
+            }
+            if entry.stat.size != 0
+                && entry.stat.matches(&stat.stat, policy)
+                && !entry.stat.is_racy(entry.mode, timestamp, policy.nanoseconds)
+            {
+                return Ok(false);
             }
             cleaner.read_observed(path, &stat, &mut data)?;
             Ok(fori_core::hash_object::<H>(ObjectKind::Blob, &data)? != entry.id)
@@ -369,10 +383,10 @@ pub(super) fn fold<H: HashKind>(
         }
         let pos = history.position(head)?;
         let tree = history.get(pos)?.tree;
+        let materialized = stage::Store(objects).materialize(ctx)?;
         if !non_ff && bases == parents {
             progress.extend_from_slice(&[b"Fast-forwarding to: ".as_slice(), pretty].concat());
             parents[0] = head;
-            let materialized = stage::Store(objects).materialize(ctx)?;
             let source = merge::preflight::Proposed { trees: &materialized, plan: Some(&result.plan) };
             let mut moved = Vec::new();
             fori_diff::tree_to_tree(&source, Some(result.root), Some(tree), |change| {
@@ -403,41 +417,26 @@ pub(super) fn fold<H: HashKind>(
             let pos = history.position(id)?;
             trees.push(history.get(pos)?.tree);
         }
-        let materialized = stage::Store(objects).materialize(ctx)?;
-        let source = merge::preflight::Proposed { trees: &materialized, plan: Some(&result.plan) };
-        let mut paths = BTreeMap::<Vec<u8>, Vec<Option<Item<H>>>>::new();
-        for (slot, &tree) in trees.iter().enumerate() {
-            crate::read_tree::unpack(&source, Some(tree), |path, item| {
-                paths.entry(path.to_vec()).or_insert_with(|| vec![None; trees.len()])[slot] = Some(item);
-                Ok(())
-            })?;
+        let reuse = materialized.can_skip_subtrees();
+        if reuse && reusable.contains(&result.root) && trees.iter().all(|&root| root == result.root) {
+            parents.push(head);
+            continue;
         }
+        let source = merge::preflight::Proposed { trees: &materialized, plan: Some(&result.plan) };
+        let walk::Scan { common, paths, .. } = walk::Scan::trees(&source, &trees, reuse.then_some(&reusable))?;
         let mut merged = BTreeMap::<Vec<u8>, Item<H>>::new();
         let mut unmerged = BTreeMap::new();
-        for (path, row) in &paths {
-            let slots: Vec<Slot<H>> = (0..trees.len())
-                .map(|t| {
-                    row[t].map(Some).or_else(|| {
-                        let below = [path.as_slice(), b"/"].concat();
-                        let parent = memchr::memchr_iter(b'/', path)
-                            .any(|i| paths.get(&path[..i]).is_some_and(|row| row[t].is_some()));
-                        let child = paths
-                            .range(below.clone()..)
-                            .take_while(|(next, _)| next.starts_with(&below))
-                            .any(|(_, row)| row[t].is_some());
-                        (parent || child).then_some(None)
-                    })
-                })
-                .collect();
-            match trivial(&slots[2..], slots[0], slots[1]) {
+        for (path, slots) in &paths {
+            match trivial(&slots[2..trees.len()], slots[0], slots[1]) {
                 Ok(Some(item)) => _ = merged.insert(path.clone(), item),
                 Ok(None) => (),
                 Err(stages) => _ = unmerged.insert(path.clone(), stages),
             }
         }
-        for (path, row) in &paths {
-            if (merged.get(path) != row[0].as_ref() || unmerged.contains_key(path))
-                && edited(path, row[0], &mut cleaner)?
+        for (path, slots) in &paths {
+            let before = slots[0].flatten();
+            if (merged.get(path) != before.as_ref() || unmerged.contains_key(path))
+                && edited(path, before, &mut cleaner)?
             {
                 automatic.failed = not_uptodate(path);
                 break;
@@ -543,20 +542,16 @@ pub(super) fn fold<H: HashKind>(
                 merged.insert(path.clone(), ours);
             }
         }
-        let entries: Vec<_> = merged
-            .iter()
-            .map(|(path, item)| {
-                let flags = Default::default();
-                Edit::Put(Entry { path, stage: 0, id: item.id, mode: item.mode, flags, stat: Default::default() })
-            })
-            .collect();
+        // Common paths cannot collide: any side with a file at an ancestor
+        // or a directory at this path makes the row non-common.
+        merged.extend(common);
         result.plan.blobs.append(&mut blobs);
         let private = stage::PrivateTrees {
             store: stage::Store(objects),
             trees: Default::default(),
             blobs: Some(&result.plan.blobs),
         };
-        let (root, _) = fori_diff::trees_for_splice(&private, &Index::empty().splice(&entries, &Default::default())?)?;
+        let root = walk::build(&private, merged, &mut reusable)?;
         let built = private.trees.into_inner();
         if last {
             if !failed.is_empty() {

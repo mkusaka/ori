@@ -112,10 +112,14 @@ static void gate(const char *kind, const char *path) {
     const char *next = getenv("OV_NEXT_PATH");
     int again = next && !access(getenv("OV_GO"),F_OK);
     if (again) tail = next;
-    if (op && tail && (!strcmp(op,kind) || (!strcmp(op,"append") && !strcmp(kind,"rename"))) &&
-        strlen(path) >= strlen(tail) &&
-        (tail[0] != '.' || strstr(path,"pack/pack-")) &&
-        !strcmp(path + strlen(path) - strlen(tail), tail) && !mkdir(getenv(again ? "OV_HIT2" : "OV_HIT"),0700)) {
+    const char *leaf = strrchr(path,'/');
+    leaf = leaf ? leaf+1 : path;
+    size_t len = tail ? strlen(tail) : 0;
+    int match = len && (tail[len-1] == '*' ? !strncmp(leaf,tail,len-1) :
+        (strlen(path) >= len && (tail[0] != '.' || strstr(path,"pack/pack-")) &&
+         !strcmp(path+strlen(path)-len,tail)));
+    if (op && match && (!strcmp(op,kind) || (!strcmp(op,"append") && !strcmp(kind,"rename"))) &&
+        !mkdir(getenv(again ? "OV_HIT2" : "OV_HIT"),0700)) {
         for (int n = 0; access(getenv(again ? "OV_GO2" : "OV_GO"),F_OK); n++) {
             if (n > 90000) _exit(124);
             usleep(1000);
